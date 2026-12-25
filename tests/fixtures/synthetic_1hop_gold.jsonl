@@ -1,0 +1,51 @@
+{"kind": "about", "name": "synthetic_1hop_gold", "issue": "tonydzi/sqlite-graph-memory #132 / #144 (1-hop neighbour promotion in the dense order)", "schema": {"note": "stem, title, body, optional superseded_by (frontmatter target stem)", "question": "query, cls (bridge|body|temporal), gold [stems], src (the seed note)"}, "encoder": "tests/test_eval.py::_BagOfWordsEncoder — unit-normalised binary bag of words over this file's own vocabulary; cosine = shared words / sqrt(|q| |d|), so a note that shares no word with a question scores exactly 0.0", "design": "every bridge/temporal gold shares zero tokens with its question; 14 distractors share exactly one token (\"notes\") with every question and carry k+5 unique fillers so their scores are distinct; seeds share exactly three tokens with their questions", "generated_by": "a one-off script kept out of the package; regenerate by hand only if the design above changes"}
+{"kind": "note", "stem": "project-ouzel", "title": "Project Ouzel", "body": "ouzel build tooling compiler pipeline decision, agreed at the planning review. See [[cobbleset]] for the tool."}
+{"kind": "note", "stem": "cobbleset", "title": "Cobbleset", "body": "Cobbleset grinds pebbles into kiln mortar beside the weir."}
+{"kind": "note", "stem": "project-kestrel", "title": "Project Kestrel", "body": "kestrel rollout schedule canary staging decision, agreed at the planning review. See [[marrowick]] for the tool."}
+{"kind": "note", "stem": "marrowick", "title": "Marrowick", "body": "Marrowick threads copper wire through willow lattice frames."}
+{"kind": "note", "stem": "project-linnet", "title": "Project Linnet", "body": "linnet cache eviction ttl warmup decision, agreed at the planning review. See [[quillstone]] for the tool."}
+{"kind": "note", "stem": "quillstone", "title": "Quillstone", "body": "Quillstone polishes agate slabs under slow running water."}
+{"kind": "note", "stem": "project-petrel", "title": "Project Petrel", "body": "petrel backup rotation snapshot restore decision, agreed at the planning review. See [[fennimore]] for the tool."}
+{"kind": "note", "stem": "fennimore", "title": "Fennimore", "body": "Fennimore stitches sailcloth panels with waxed hemp twine."}
+{"kind": "note", "stem": "project-dunlin", "title": "Project Dunlin", "body": "dunlin search latency percentile budget decision, agreed at the planning review. See [[tarragon]] for the tool."}
+{"kind": "note", "stem": "tarragon", "title": "Tarragon", "body": "Tarragon dries bundled herbs along the rafters of the barn."}
+{"kind": "note", "stem": "project-avocet", "title": "Project Avocet", "body": "avocet onboarding checklist mentor handbook decision, agreed at the planning review. See [[bramblecote]] for the tool."}
+{"kind": "note", "stem": "bramblecote", "title": "Bramblecote", "body": "Bramblecote weaves hazel hurdles for the upper sheep fold."}
+{"kind": "note", "stem": "project-godwit", "title": "Project Godwit", "body": "godwit metrics dashboard alerting histogram decision, agreed at the planning review. See [[silverne]] for the tool."}
+{"kind": "note", "stem": "silverne", "title": "Silverne", "body": "Silverne casts pewter buttons in a two part sand mould."}
+{"kind": "note", "stem": "project-whimbrel", "title": "Project Whimbrel", "body": "whimbrel release cadence changelog tagging decision, agreed at the planning review. See [[ashgrove]] for the tool."}
+{"kind": "note", "stem": "ashgrove", "title": "Ashgrove", "body": "Ashgrove splits oak billets and stacks them to season."}
+{"kind": "note", "stem": "distractor-01", "title": "Distractor 01", "body": "notes riku00 rite01 rilo02 ripa03 rini04 risu05"}
+{"kind": "note", "stem": "distractor-02", "title": "Distractor 02", "body": "notes mopa00 moni01 mosu02 mode03 moga04 mowi05 mozo06"}
+{"kind": "note", "stem": "distractor-03", "title": "Distractor 03", "body": "notes kude00 kuga01 kuwi02 kuzo03 kube04 kuva05 kuri06 kumo07"}
+{"kind": "note", "stem": "distractor-04", "title": "Distractor 04", "body": "notes tezo00 tebe01 teva02 teri03 temo04 teku05 tete06 telo07 tepa08"}
+{"kind": "note", "stem": "distractor-05", "title": "Distractor 05", "body": "notes lori00 lomo01 loku02 lote03 lolo04 lopa05 loni06 losu07 lode08 loga09"}
+{"kind": "note", "stem": "distractor-06", "title": "Distractor 06", "body": "notes pate00 palo01 papa02 pani03 pasu04 pade05 paga06 pawi07 pazo08 pabe09 pava10"}
+{"kind": "note", "stem": "distractor-07", "title": "Distractor 07", "body": "notes nini00 nisu01 nide02 niga03 niwi04 nizo05 nibe06 niva07 niri08 nimo09 niku10 nite11"}
+{"kind": "note", "stem": "distractor-08", "title": "Distractor 08", "body": "notes suga00 suwi01 suzo02 sube03 suva04 suri05 sumo06 suku07 sute08 sulo09 supa10 suni11 susu12"}
+{"kind": "note", "stem": "distractor-09", "title": "Distractor 09", "body": "notes debe00 deva01 deri02 demo03 deku04 dete05 delo06 depa07 deni08 desu09 dede10 dega11 dewi12 dezo13"}
+{"kind": "note", "stem": "distractor-10", "title": "Distractor 10", "body": "notes gamo00 gaku01 gate02 galo03 gapa04 gani05 gasu06 gade07 gaga08 gawi09 gazo10 gabe11 gava12 gari13 gamo14"}
+{"kind": "note", "stem": "distractor-11", "title": "Distractor 11", "body": "notes wilo00 wipa01 wini02 wisu03 wide04 wiga05 wiwi06 wizo07 wibe08 wiva09 wiri10 wimo11 wiku12 wite13 wilo14 wipa15"}
+{"kind": "note", "stem": "distractor-12", "title": "Distractor 12", "body": "notes zosu00 zode01 zoga02 zowi03 zozo04 zobe05 zova06 zori07 zomo08 zoku09 zote10 zolo11 zopa12 zoni13 zosu14 zode15 zoga16"}
+{"kind": "note", "stem": "distractor-13", "title": "Distractor 13", "body": "notes bewi00 bezo01 bebe02 beva03 beri04 bemo05 beku06 bete07 belo08 bepa09 beni10 besu11 bede12 bega13 bewi14 bezo15 bebe16 beva17"}
+{"kind": "note", "stem": "distractor-14", "title": "Distractor 14", "body": "notes vava00 vari01 vamo02 vaku03 vate04 valo05 vapa06 vani07 vasu08 vade09 vaga10 vawi11 vazo12 vabe13 vava14 vari15 vamo16 vaku17 vate18"}
+{"kind": "note", "stem": "pelican-hosting-2024", "title": "Pelican Hosting 2024", "superseded_by": "ledger-harbor", "body": "pelican hosting decision from 2024, since replaced; the frontmatter names the successor."}
+{"kind": "note", "stem": "ledger-harbor", "title": "Ledger Harbor", "body": "Ledger Harbor keeps the moorings and the tide tables for the inner basin."}
+{"kind": "question", "query": "ouzel build tooling notes", "cls": "bridge", "gold": ["cobbleset"], "src": "project-ouzel"}
+{"kind": "question", "query": "ouzel compiler pipeline notes", "cls": "body", "gold": ["project-ouzel"], "src": "project-ouzel"}
+{"kind": "question", "query": "kestrel rollout schedule notes", "cls": "bridge", "gold": ["marrowick"], "src": "project-kestrel"}
+{"kind": "question", "query": "kestrel canary staging notes", "cls": "body", "gold": ["project-kestrel"], "src": "project-kestrel"}
+{"kind": "question", "query": "linnet cache eviction notes", "cls": "bridge", "gold": ["quillstone"], "src": "project-linnet"}
+{"kind": "question", "query": "linnet ttl warmup notes", "cls": "body", "gold": ["project-linnet"], "src": "project-linnet"}
+{"kind": "question", "query": "petrel backup rotation notes", "cls": "bridge", "gold": ["fennimore"], "src": "project-petrel"}
+{"kind": "question", "query": "petrel snapshot restore notes", "cls": "body", "gold": ["project-petrel"], "src": "project-petrel"}
+{"kind": "question", "query": "dunlin search latency notes", "cls": "bridge", "gold": ["tarragon"], "src": "project-dunlin"}
+{"kind": "question", "query": "dunlin percentile budget notes", "cls": "body", "gold": ["project-dunlin"], "src": "project-dunlin"}
+{"kind": "question", "query": "avocet onboarding checklist notes", "cls": "bridge", "gold": ["bramblecote"], "src": "project-avocet"}
+{"kind": "question", "query": "avocet mentor handbook notes", "cls": "body", "gold": ["project-avocet"], "src": "project-avocet"}
+{"kind": "question", "query": "godwit metrics dashboard notes", "cls": "bridge", "gold": ["silverne"], "src": "project-godwit"}
+{"kind": "question", "query": "godwit alerting histogram notes", "cls": "body", "gold": ["project-godwit"], "src": "project-godwit"}
+{"kind": "question", "query": "whimbrel release cadence notes", "cls": "bridge", "gold": ["ashgrove"], "src": "project-whimbrel"}
+{"kind": "question", "query": "whimbrel changelog tagging notes", "cls": "body", "gold": ["project-whimbrel"], "src": "project-whimbrel"}
+{"kind": "question", "query": "pelican hosting successor notes", "cls": "temporal", "gold": ["ledger-harbor"], "src": "pelican-hosting-2024"}
+{"kind": "question", "query": "Pelican Hosting 2024 notes", "cls": "temporal", "gold": ["ledger-harbor"], "src": "pelican-hosting-2024"}
