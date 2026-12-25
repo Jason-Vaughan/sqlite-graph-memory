@@ -16,10 +16,13 @@ Per cell/class, the summary also reports:
     gate_rate         share of queries where this cell's entity_gate fired (query-shape
                       only — computed even on hops=0 cells, where it has no effect)
     hop_applied_rate  share of queries where expand_1hop actually admitted >=1 new
-                      candidate. A metric can be unchanged between an entity-gate-on and
-                      an entity-gate-off cell for two very different reasons — the gate
-                      firing, or the hop firing but adding nothing the reranker needed
-                      (issue #93) — and only hop_applied_rate tells those apart.
+                      candidate, or lifted one already in the pool (all it can do on a
+                      vault smaller than the pool; not counted under --rerank, which
+                      ignores the lift). A metric can be unchanged between an
+                      entity-gate-on and an entity-gate-off cell for two very different
+                      reasons — the gate firing, or the hop firing but adding nothing the
+                      reranker needed (issue #93) — and only hop_applied_rate tells those
+                      apart.
     rank_churn        share of queries where this cell's top-12 differs at all from the
                       0-hop baseline's, for the same query. A single-note gold pins
                       rank #1 regardless of what fills ranks 2..12, so delta_ndcg can
@@ -36,7 +39,9 @@ USAGE
     python eval/run_ablation.py --gold eval/gold-2026-09-16.jsonl
     python eval/run_ablation.py --gold ... --grid default --out eval/ablation-run1
 
-Config (env): BRAIN_INDEX_DIR (index to score), same as run_eval.py / brain_ask.py.
+Config (env): BRAIN_INDEX_DIR (index to score) and BRAIN_PARENT_WEIGHT (share of a seed's
+score its 1-hop neighbours inherit, default 0.5; run once with 0 to ablate the lift), same as
+run_eval.py / brain_ask.py.
 """
 import argparse
 import csv
@@ -156,10 +161,10 @@ def score_grid(gold, grid, emb, meta, enc, ce, by_base=None):
 
     `gated` is whether this cell's entity_gate suppressed the hop for this query,
     independent of `hops` (it reflects what the gate alone would have done).
-    `hop_applied` is whether expand_1hop actually admitted >=1 new candidate for
-    this (query, cell) — the thing a metric delta can't show when the gold note
-    was already in `base` (issue #93: gate-on and gate-off score identically
-    because admission, not suppression, is what moved).
+    `hop_applied` is whether expand_1hop actually admitted >=1 new candidate, or lifted
+    one already in the pool, for this (query, cell) — the thing a metric delta can't
+    show when the gold note was already in `base` (issue #93: gate-on and gate-off
+    score identically because admission, not suppression, is what moved).
     `rank_changed` is whether this cell's top-12 ranking differs at all from the
     0-hop baseline cell's, for this same query — a single-note gold pins rank #1
     regardless of what fills ranks 2..12, so recall/mrr/ndcg can read unchanged
@@ -182,20 +187,25 @@ def score_grid(gold, grid, emb, meta, enc, ce, by_base=None):
         for cell in grid:
             base = order_max[:cell['topk']]
             gated = cell['entity_gate'] and is_entity
-            # Gated cells still follow superseded_by (issue #93), matching brain_ask.main().
-            added = (ba.expand_1hop(sims, meta, base, by_base, ghops=cell['ghops'], gmax=cell['gmax'],
-                                     only_superseded=gated)
-                     if cell['hops'] and base else [])
-            scored = ba.rerank_candidates(ce, g['query'], base + added, meta, sims=sims)
+            added, scores, hop_applied = [], sims, False
+            if cell['hops'] and base:
+                # Gated cells still follow superseded_by (issue #93), matching brain_ask.main().
+                added = ba.expand_1hop(sims, meta, base, by_base, ghops=cell['ghops'],
+                                       gmax=cell['gmax'], only_superseded=gated)
+                scores = ba.blend_parent_scores(sims, added.parents)
+                # The cross-encoder never reads `scores`: under --rerank a lift moves nothing.
+                lifted = ba.lifted_by_hop(added.parents, sims, scores) if ce is None else set()
+                hop_applied = bool(added) or bool(lifted)
+            scored = ba.rerank_candidates(ce, g['query'], base + added, meta, sims=scores)
             ranked = [stem_of(i) for i, _ in scored]
-            cell_results.append((cell, ranked, gated, added))
+            cell_results.append((cell, ranked, gated, hop_applied))
         base_ranked = next((r for c, r, _, _ in cell_results if c['name'] == baseline_name), None)
-        for cell, ranked, gated, added in cell_results:
+        for cell, ranked, gated, hop_applied in cell_results:
             rows.append({'cell': cell['name'], 'cls': g['cls'],
                          'recall': recall_at(ranked, g['gold']),
                          'mrr': mrr_at(ranked, g['gold']),
                          'ndcg': ndcg_at(ranked, g['gold']),
-                         'gated': gated, 'hop_applied': bool(added),
+                         'gated': gated, 'hop_applied': hop_applied,
                          'rank_changed': base_ranked is not None and ranked != base_ranked})
     return rows
 

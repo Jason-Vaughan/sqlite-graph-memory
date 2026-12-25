@@ -2,13 +2,15 @@
 """run_eval.py — score the retrieval pipeline on a frozen gold set. Recall@12 / MRR / nDCG@12.
 
 It imports `brain_ask.py` and calls the SAME functions the agent calls — load_index,
-retrieve_candidates, expand_1hop, rerank_candidates — so what you measure is what runs.
+retrieve_candidates, expand_1hop, blend_parent_scores, rerank_candidates — so what you
+measure is what runs.
 An eval that re-implements the pipeline measures the re-implementation.
 
 Every question is scored twice, in both retrieval modes, on the same candidates budget:
 
     vector   dense retrieve -> rerank            (what you get without the graph)
-    graph    dense -> 1-hop [[wikilinks]] -> rerank
+    graph    dense -> 1-hop [[wikilinks]], each neighbour lifted to a share of its seed's
+             score -> rerank (the associative arm of `sgm-ask --ab`; no entity gate)
     ppr      graph, then personalized PageRank fused with the reranker by RRF, top 5
              protected (only with --ppr; see src/sqlite_graph_memory/ppr.py)
 
@@ -21,7 +23,8 @@ USAGE
     python eval/run_eval.py --gold ... --ppr             # add the PageRank lane as a 3rd mode
     python eval/run_eval.py --selftest                   # metrics only, no model, no index
 
-Config (env): BRAIN_INDEX_DIR (index to score), TURNSTATE_DB (where --sqlite appends a
+Config (env): BRAIN_INDEX_DIR (index to score), BRAIN_PARENT_WEIGHT (the neighbours' share,
+default 0.5; 0 scores the graph without the lift), TURNSTATE_DB (where --sqlite appends a
 `gold_eval` row per class/mode so runs accumulate into a history you can diff).
 
 RED-TEST HOOK: with EVAL_MUTANT=1 the nDCG function returns a perfect 1.000 for every
@@ -144,17 +147,21 @@ def score_gold(gold, progress=True, ppr=False):
         sims = ba.query_sims(enc, emb, g['query'])
         base = ba.retrieve_candidates(sims, meta)
         added = ba.expand_1hop(sims, meta, base, by_base)
+        # As in brain_ask.main(): `scores` ranks the graph pool, raw `sims` the vector pool.
+        scores = ba.blend_parent_scores(sims, added.parents)
+        # The cross-encoder never reads `scores`, so under --rerank a lift moves nothing.
+        lifted = ba.lifted_by_hop(added.parents, sims, scores) if ce is None else set()
         lists = {'vector': ba.rerank_candidates(ce, g['query'], base, meta, sims=sims)}
         if ppr:
             # One rerank of the graph pool serves both modes: `graph` is its top-12, exactly
             # what rerank_candidates(topn=12) returns, and `ppr` fuses the FULL list.
-            full = ba.rerank_candidates(ce, g['query'], base + added, meta, topn=None, sims=sims)
+            full = ba.rerank_candidates(ce, g['query'], base + added, meta, topn=None, sims=scores)
             lists['graph'] = full[:TOPN]
             lane = ba.ppr_lane(meta, sims, base)
             ppr_ran = ppr_ran or bool(lane)
             lists['ppr'] = ba.fuse_ppr(full, meta, lane, TOPN)
         else:
-            lists['graph'] = ba.rerank_candidates(ce, g['query'], base + added, meta, sims=sims)
+            lists['graph'] = ba.rerank_candidates(ce, g['query'], base + added, meta, sims=scores)
         res = {}
         for mode, scored in lists.items():
             ranked = [stem_of(i) for i, _ in scored]
@@ -164,7 +171,7 @@ def score_gold(gold, progress=True, ppr=False):
                          'ndcg': ndcg_at(ranked, g['gold'])}
         rows.append({**g, 'entity_gate': ba.looks_like_entity(g['query']),
                      'cand_vector': len(base), 'cand_graph_added': len(added),
-                     'sec': round(time.time() - tq, 2), 'res': res})
+                     'cand_graph_lifted': len(lifted), 'sec': round(time.time() - tq, 2), 'res': res})
         if progress and (k + 1) % 20 == 0:
             sys.stderr.write('  %d/%d  %.0fs\n' % (k + 1, len(gold), time.time() - t0))
     cfg = {'index_chunks': len(emb), 'embedder': ba.E5_MODEL, 'reranker': ba.RERANK_MODEL if ce is not None else 'none',
@@ -172,8 +179,9 @@ def score_gold(gold, progress=True, ppr=False):
            'sec_per_q': round((time.time() - t0) / max(len(rows), 1), 2)}
     # expand_1hop degrades to [] on any failure, by design — a broken graph must never break
     # recall. In an eval that same silence is a lie: every graph row equals its vector row and
-    # the table reads "the graph adds nothing" instead of "the graph never ran".
-    if rows and not any(r['cand_graph_added'] for r in rows):
+    # the table reads "the graph adds nothing" instead of "the graph never ran". A vault that
+    # fits in the pool leaves nothing to admit; there a lift is what proves the hop ran.
+    if rows and not any(r['cand_graph_added'] or r['cand_graph_lifted'] for r in rows):
         sys.stderr.write('!! the graph added no neighbours to ANY question — link resolution or '
                          'the index is broken, not the graph. The graph rows below are the '
                          'vector rows.\n')

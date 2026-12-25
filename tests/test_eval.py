@@ -31,6 +31,7 @@ from build_gold import (build_gold, first_paragraph, indexed_stems,  # noqa: E40
                         lang_of, read_notes)
 from run_eval import mrr_at, ndcg_at, recall_at, SMALL_N  # noqa: E402
 import run_ablation  # noqa: E402
+import run_eval  # noqa: E402
 from run_ablation import (DEFAULT_GRID, format_markdown, low_n_warnings,  # noqa: E402
                           parse_grid, score_grid, summarize_grid, write_csv)
 
@@ -741,3 +742,153 @@ def test_weight_zero_is_the_pre_fix_pipeline_exactly(tmp_path):
             added = ba.expand_1hop(sims, meta, base, by_base, only_superseded=gated)
             old = [stem_of(i) for i, _ in ba.rerank_candidates(None, g['query'], base + added, meta, sims=sims)]
             assert old == rankings[('hop-w0.0-pool%d' % topk, g['query'])]
+
+
+# ------------------------------------------------------------------ the eval scripts rank like the live pipeline (issue #10)
+# Both scripts call brain_ask's own functions, but until #10 they ranked the graph pool by raw
+# similarity while main() ranked it by the lifted scores, so their graph rows measured a
+# pipeline nobody runs. The reference below is therefore main() itself, driven end to end over
+# the synthetic fixture, never a second copy of its logic.
+_ASK_LINE_RX = re.compile(r'^\s*\d+\. \[rr=\s*[-\d.]+\] \[[^\]]*\] (.*?)(?: \+graph)?$')
+_AB_LINE_RX = re.compile(r'^\s*\d+\. \[\s*[-\d.]+\] (.*?)(?:  <== (?:\+graph|NEW))?$')
+
+
+@pytest.fixture
+def live(tmp_path, monkeypatch):
+    """The synthetic index installed where brain_ask looks for it, with every env var that
+    changes the ranking cleared. `live.ask(*argv)` runs main() and returns its answer text."""
+    from types import SimpleNamespace
+    notes, questions = _load_fixture()
+    emb, meta, enc = _synthetic_index(tmp_path, notes, questions)
+    marker, answer = tmp_path / '_brain_e5.npy', tmp_path / 'answer.txt'
+    marker.write_bytes(b'')
+    monkeypatch.setattr(ba, 'EMB', marker)
+    monkeypatch.setattr(ba, 'AB_DB', tmp_path / 'turnstate.db')
+    monkeypatch.setattr(ba, 'load_index', lambda *a, **k: (emb, meta))
+    monkeypatch.setattr(ba, 'load_encoder', lambda *a, **k: enc)
+    monkeypatch.setattr(ba, 'pick_device', lambda: 'cpu')
+    monkeypatch.setenv('BRAIN_ANSWER_OUT', str(answer))
+    monkeypatch.setenv('SGM_NO_STAR_PROMPT', '1')
+    for var in ('SGM_RERANK', 'SGM_PPR', 'BRAIN_TOPK_RETRIEVE', 'BRAIN_PARENT_WEIGHT', 'BRAIN_AB_JSON'):
+        monkeypatch.delenv(var, raising=False)
+    stem = {n['title']: n['stem'] for n in notes}
+
+    def ask(*argv):
+        with monkeypatch.context() as m:
+            m.setattr(sys, 'argv', ['sgm-ask', *argv])
+            ba.main()
+        return answer.read_text(encoding='utf-8')
+
+    def ranked(text, rx):
+        return [stem[m.group(1)] for m in map(rx.match, text.splitlines()) if m]
+
+    return SimpleNamespace(
+        questions=questions, emb=emb, meta=meta, enc=enc,
+        graph=lambda q, *flags: ranked(ask(*flags, '--graph', q), _ASK_LINE_RX),
+        ab=lambda q: [ranked(arm, _AB_LINE_RX) for arm in
+                      ask('--ab', q).split('--- ASSOCIATIVE memory (vector+graph) ---')])
+
+
+def _grid_rankings(monkeypatch, live, grid):
+    """score_grid() over the fixture -> (rows, {(cell, query): ranked stems}). score_grid reports
+    metrics only, so the rankings are read off the rerank_candidates calls it makes, one per
+    (query, cell) in grid order."""
+    real, calls = ba.rerank_candidates, []
+
+    def spy(*args, **kwargs):
+        calls.append(real(*args, **kwargs))
+        return calls[-1]
+
+    with monkeypatch.context() as m:
+        m.setattr(ba, 'rerank_candidates', spy)
+        rows = score_grid(live.questions, grid, live.emb, live.meta, live.enc, None)
+    keys = [(c['name'], q['query']) for q in live.questions for c in grid]
+    assert len(calls) == len(keys)
+    return rows, {k: [Path(live.meta[i]['path']).stem for i, _ in scored] for k, scored in zip(keys, calls)}
+
+
+@pytest.mark.parametrize('weight', ['', '0'], ids=['default-weight', 'weight-0'])
+def test_run_eval_ranks_both_modes_exactly_like_sgm_ask_ab(live, monkeypatch, weight):
+    """run_eval's two columns are the two arms of `sgm-ask --ab`: same notes, same order, for
+    every question. --ab is the counterpart, not --graph, because neither applies the entity
+    gate. BRAIN_PARENT_WEIGHT=0 must reach both sides alike."""
+    monkeypatch.setenv('BRAIN_PARENT_WEIGHT', weight)
+    rows, _ = run_eval.score_gold(live.questions, progress=False)
+    for r in rows:
+        direct, associative = live.ab(r['query'])
+        assert len(direct) == len(associative) == 12
+        assert r['res']['vector']['ranked'] == direct, r['query']
+        assert r['res']['graph']['ranked'] == associative, r['query']
+    bridge = [r['res'] for r in rows if r['cls'] == 'bridge']
+    assert {b['vector']['recall'] for b in bridge} == {0.0}
+    assert {b['graph']['recall'] for b in bridge} == {0.0 if weight == '0' else 1.0}
+
+
+def test_run_eval_ppr_mode_fuses_the_lifted_order_like_sgm_ask(live):
+    """--ppr ranks the graph pool once and serves two columns from it. Both must start from the
+    lifted scores: `graph` equals the run without --ppr, `ppr` equals `sgm-ask --ppr --graph`
+    (ungated questions only: run_eval does not apply the entity gate, --graph does)."""
+    plain, _ = run_eval.score_gold(live.questions, progress=False)
+    fused, _ = run_eval.score_gold(live.questions, progress=False, ppr=True)
+    assert [r['res']['graph'] for r in fused] == [r['res']['graph'] for r in plain]
+    ungated = [r for r in fused if not r['entity_gate']]
+    assert len(ungated) == 17
+    for r in ungated:
+        assert r['res']['ppr']['ranked'] == live.graph(r['query'], '--ppr'), r['query']
+
+
+def test_run_eval_calls_the_graph_dead_only_when_the_hop_moved_nothing(live, monkeypatch, capsys):
+    """The whole 32-note vault fits in the 60-note pool, so the hop admits nothing and lifting is
+    all it does. That is a working graph, and the 'broken link resolution' warning must stay
+    quiet. At weight 0 the graph rows really are the vector rows, and it must still fire."""
+    rows, _ = run_eval.score_gold(live.questions, progress=False)
+    assert {r['cand_graph_added'] for r in rows} == {0}
+    assert 'the graph added no neighbours' not in capsys.readouterr().err
+    assert all(r['cand_graph_lifted'] >= 1 for r in rows)
+
+    monkeypatch.setenv('BRAIN_PARENT_WEIGHT', '0')
+    rows, _ = run_eval.score_gold(live.questions, progress=False)
+    assert {r['cand_graph_lifted'] for r in rows} == {0}
+    assert all(r['res']['graph'] == r['res']['vector'] for r in rows)
+    assert 'the graph added no neighbours' in capsys.readouterr().err
+
+    # Same under the cross-encoder: it never reads the lifted scores, so no lift is reported.
+    monkeypatch.delenv('BRAIN_PARENT_WEIGHT')
+    monkeypatch.setenv('SGM_RERANK', '1')
+    monkeypatch.setattr(ba, 'load_reranker', lambda *a, **k: _FakeReranker())
+    rows, _ = run_eval.score_gold(live.questions, progress=False)
+    assert {r['cand_graph_lifted'] for r in rows} == {0}
+    assert all(r['res']['graph'] == r['res']['vector'] for r in rows)
+
+
+@pytest.mark.parametrize('weight', ['', '0'], ids=['default-weight', 'weight-0'])
+def test_run_ablation_ranks_every_hop_cell_exactly_like_sgm_ask_graph(live, monkeypatch, weight):
+    """A gated 1-hop cell is `sgm-ask --graph` at the same pool, the entity-shaped question
+    included (only its superseded_by target is lifted). The 0-hop cell keeps raw similarity."""
+    monkeypatch.setenv('BRAIN_PARENT_WEIGHT', weight)
+    grid = parse_grid('hops=0,topk=60,name=0-hop;hops=1,topk=60,name=pool60;hops=1,topk=12,name=pool12')
+    rows, rankings = _grid_rankings(monkeypatch, live, grid)
+    for q in (q['query'] for q in live.questions):
+        assert rankings['0-hop', q] == live.ab(q)[0], q
+        assert rankings['pool60', q] == live.graph(q), q
+        assert rankings['pool12', q] == live.graph(q, '--pool', '12'), q
+    recall = {(r['cell'], r['class']): r['recall'] for r in summarize_grid(rows, grid, ['bridge', 'temporal'])}
+    for cls in ('bridge', 'temporal'):
+        assert recall['0-hop', cls] == 0.0
+        assert recall['pool60', cls] == recall['pool12', cls] == (0.0 if weight == '0' else 1.0)
+
+
+def test_hop_applied_counts_a_neighbour_the_hop_lifted_inside_the_pool(live, monkeypatch):
+    """At pool 60 the hop admits nothing on this vault, so counting admissions alone read 0.0
+    beside a page it had reordered for every question. A lift counts only if it can matter: not
+    at weight 0, and not under the cross-encoder, which never reads the lifted scores."""
+    grid = parse_grid('hops=0,topk=60,name=0-hop;hops=1,topk=60,name=pool60;hops=1,topk=12,name=pool12')
+
+    def hop_applied_rate(ce=None):
+        rows = score_grid(live.questions, grid, live.emb, live.meta, live.enc, ce)
+        return {r['cell']: r['hop_applied_rate'] for r in summarize_grid(rows, grid, [])}
+
+    assert hop_applied_rate() == {'0-hop': 0.0, 'pool60': 1.0, 'pool12': 1.0}
+    assert hop_applied_rate(_FakeReranker()) == {'0-hop': 0.0, 'pool60': 0.0, 'pool12': 1.0}
+    monkeypatch.setenv('BRAIN_PARENT_WEIGHT', '0')
+    assert hop_applied_rate() == {'0-hop': 0.0, 'pool60': 0.0, 'pool12': 1.0}
