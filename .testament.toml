@@ -2,23 +2,22 @@
 # machine-specific belongs here: the coordinator's address and keys live in each machine's
 # own ~/.config/testament.
 #
-# Same install as .github/workflows/tests.yml: numpy and pytest, nothing else. The suite
-# needs no model download, so the optional extras stay out and their tests skip, as in CI.
+# The image installs what .github/workflows/tests.yml does: numpy and pytest. The suite needs
+# no model download, so the optional extras stay out and their tests skip, as in CI.
 manifest_version = 2
 name = "sqlite-graph-memory"
-# Host, because the repo has no Dockerfile. The pool's admin has to grant this executor.
-executor = "host"
-# uv brings its own Python and packages, so a runner needs uv and no `python` on its PATH.
-# The packages are in the command, not in [setup], because a local fallback skips [setup].
-# --no-project: the tests import from src/, so the package itself is not installed.
-command = [
-  "uv", "run", "--no-project", "--python", "3.12",
-  "--with", "numpy>=1.24", "--with", "pytest",
-  "python", "-m", "pytest",
-]
+executor = "container"
+command = ["python", "-m", "pytest"]
 default_selection = ["tests/"]
-# Holds the Python and numpy floors the command above follows.
-env_inputs = ["pyproject.toml"]
+env_inputs = [".devcontainer/Dockerfile", "pyproject.toml"]
+
+[image]
+dockerfile = ".devcontainer/Dockerfile"
+inputs = [".devcontainer/Dockerfile"]
+
+[setup]
+# Nothing to install: the tests import from src/, and the image holds the dependencies.
+steps = []
 
 [git]
 # tests/test_changelog_released.py reads CHANGELOG.md at every release tag. Without the tags
