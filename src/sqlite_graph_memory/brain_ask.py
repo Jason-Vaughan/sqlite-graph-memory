@@ -2,7 +2,8 @@
 """brain_ask.py — vector retrieval + graph expansion + A/B harness over a markdown vault.
 
 Pipeline: e5-base dense retrieve (top-60, dedup by file) -> optional 1-hop wikilink
-graph expansion -> dense order (cross-encoder rerank only with --rerank) -> top-12.
+graph expansion, each neighbour lifted to PARENT_WEIGHT x its seed's dense score ->
+dense order (cross-encoder rerank only with --rerank) -> top-12.
 
 USAGE:
   python brain_ask.py "question"              # vector-only (Direct memory)
@@ -16,6 +17,8 @@ USAGE:
 Config (env, all optional):
   BRAIN_INDEX_DIR   dir holding the embedding index (default: ./index)
   BRAIN_TOPK_RETRIEVE  dense candidate pool size before rerank (default: 60; CLI --pool overrides)
+  BRAIN_PARENT_WEIGHT  share of a seed's dense score its 1-hop neighbours inherit in the
+                    dense order (default: 0.5; 0 turns the promotion off; see #132, #144)
   TURNSTATE_DB      SQLite db for A/B telemetry (default: ./turnstate.db)
   BRAIN_ANSWER_OUT  file to mirror the answer into (default: ./_brain_answer.txt)
   BRAIN_AB_JSON     if set, --ab also writes a structured JSON diff to this path
@@ -47,6 +50,11 @@ RERANK_MODEL = 'cross-encoder/mmarco-mMiniLMv2-L12-H384-v1'
 TOPK_RETRIEVE = 60
 TOPN = 12
 GHOPS, GMAX = 15, 40   # graph-expansion: expand from top-GHOPS hits, add at most GMAX neighbours
+# In the default dense order a 1-hop neighbour scores max(its own similarity, PARENT_WEIGHT x
+# its seed's). Without it a linked note that shares no words with the query sits at the
+# bottom of the pool, and with the rerank off (0.3.7) the hop admits notes nobody ever sees
+# (issues #132, #144). 0.5 is pinned by tests/test_brain_ask.py; BRAIN_PARENT_WEIGHT overrides.
+PARENT_WEIGHT = 0.5
 
 # Known single-token product/tool names for the entity gate (see looks_like_entity).
 # Extend with the tools/projects that appear in YOUR vault.
@@ -279,6 +287,19 @@ class _BasenameIndex(dict):
         self.root = root
 
 
+class _HopResult(list):
+    """What expand_1hop() returns: the neighbour chunks it admits, as a list, plus `parents`,
+    {neighbour chunk: seed chunk} for every link it resolved -- the admitted neighbours AND the
+    ones already in the pool, which the dense order alone leaves at the bottom (issues #132,
+    #144). A list, so a caller that only wants the admitted chunks (base + added, len, set) is
+    unchanged; blend_parent_scores() reads `parents`."""
+    __slots__ = ('parents',)
+
+    def __init__(self, *args, parents=None):
+        super().__init__(*args)
+        self.parents = {} if parents is None else parents
+
+
 def vault_root(meta):
     """Common directory prefix of every chunk path in `meta`, computed once per index."""
     paths = [Path(m['path']).as_posix() for m in meta]
@@ -342,9 +363,17 @@ def expand_1hop(sims, meta, base_order, by_base=None, ghops=GHOPS, gmax=GMAX, ro
     of every wikilink (issue #93): the entity gate uses this to still reach a replacement
     note while leaving general wikilink expansion gated off.
 
-    Bounded by ghops/gmax. CRASH-SAFETY: any failure returns [] and the caller degrades to
-    vector-only -- worst case you get the old result, never an empty or broken recall."""
-    added = []
+    The list comes back as a _HopResult whose `parents` maps {neighbour chunk: seed chunk}
+    for every link the hop resolved -- the neighbours it admits AND the ones already in
+    base_order, which the dense order alone leaves at the bottom of the pool (issues #132,
+    #144). The first seed to reach a neighbour is kept; base_order is in dense order, so
+    that is its best seed. blend_parent_scores() turns the map into lifted scores; a caller
+    that ignores the attribute sees exactly the list it always got.
+
+    Bounded by ghops/gmax. CRASH-SAFETY: any failure returns an empty result and the caller
+    degrades to vector-only -- worst case you get the old result, never an empty or broken
+    recall."""
+    added = _HopResult()
     if not base_order: return added
     try:
         by_base = by_base or index_by_basename(meta)
@@ -359,14 +388,68 @@ def expand_1hop(sims, meta, base_order, by_base=None, ghops=GHOPS, gmax=GMAX, ro
                 idxs = _resolve_target_chunks(tgt, by_base, meta, root=root)
                 if not idxs: continue
                 best = max(idxs, key=lambda j: sims[j])   # best chunk of neighbour for THIS query
+                if best != i:
+                    added.parents.setdefault(best, i)
                 if best in in_order: continue
                 in_order.add(best); added.append(best)
                 if len(added) >= gmax: break
             if len(added) >= gmax: break
     except Exception as e:
         sys.stderr.write(("graph-expansion fell back to vector (%s)" % e) + chr(10))
-        return []
+        return _HopResult()
     return added
+
+
+def parent_weight(env=None):
+    """How much of a seed's dense score its 1-hop neighbours inherit (issues #132, #144).
+
+    PARENT_WEIGHT (0.5) unless BRAIN_PARENT_WEIGHT names a number from 0 to 1: 0 turns the
+    promotion off, 1 lets a neighbour tie its seed. A bad value exits with one line, the way
+    BRAIN_TOPK_RETRIEVE does, instead of silently running with the default."""
+    env = os.environ if env is None else env
+    raw = (env.get('BRAIN_PARENT_WEIGHT') or '').strip()
+    if not raw:
+        return PARENT_WEIGHT
+    try:
+        w = float(raw)
+    except ValueError as exc:
+        sys.stderr.write('invalid BRAIN_PARENT_WEIGHT=%r (expected a number from 0 to 1)\n' % raw)
+        raise SystemExit(2) from exc
+    if not 0.0 <= w <= 1.0:          # also rejects nan, which fails both comparisons
+        sys.stderr.write('invalid BRAIN_PARENT_WEIGHT=%r (must be from 0 to 1)\n' % raw)
+        raise SystemExit(2)
+    return w
+
+
+def blend_parent_scores(sims, parents, weight=None):
+    """A copy of `sims` in which every 1-hop neighbour scores at least `weight` x its seed.
+
+    score[j] = max(sims[j], weight * sims[parents[j]]) for each neighbour j that expand_1hop()
+    recorded in `parents`; every other chunk keeps its dense similarity. `weight` defaults to
+    parent_weight(). The blend never lowers a score and, with weight <= 1, never puts a
+    neighbour above its own seed, so a seed that led the dense order still leads. Weight 0
+    reproduces the plain dense order the hop produced before this change (issues #132, #144).
+    `sims` itself is left untouched: the vector-only arm of --ab and every later grid cell of
+    eval/run_ablation.py rank from the same array."""
+    w = parent_weight() if weight is None else float(weight)
+    if not 0.0 <= w <= 1.0:
+        raise ValueError('parent weight must be from 0 to 1, got %r' % (weight,))
+    out = np.array(sims, copy=True)
+    if not np.issubdtype(out.dtype, np.floating):
+        out = out.astype('float64')
+    if w == 0.0 or not parents:
+        return out
+    for j, i in parents.items():
+        inherited = w * float(sims[i])
+        if inherited > float(out[j]):
+            out[j] = inherited
+    return out
+
+
+def lifted_by_hop(parents, sims, blended):
+    """Chunks blend_parent_scores() raised above their own dense similarity: in-pool notes
+    the hop promoted without admitting. Marked +graph in the answer like the admitted ones."""
+    return {j for j in parents if float(blended[j]) > float(sims[j])}
 
 
 def rerank_enabled(env=None, argv=None):
@@ -561,7 +644,13 @@ def main():
     base_order = list(order); added = []
     if (graph or ab) and order:
         added = expand_1hop(sims, meta, base_order)
-    graph_order = base_order + added; graph_set = set(added)
+    # Dense order with every hop neighbour lifted to PARENT_WEIGHT x its seed (#132, #144):
+    # `scores` ranks the graph pool, `sims` alone ranks the vector-only pool. With --rerank
+    # the cross-encoder judges each candidate itself and neither array is consulted.
+    parents = getattr(added, 'parents', {})           # a plain list (a stubbed hop) lifts nothing
+    scores = blend_parent_scores(sims, parents)
+    graph_order = base_order + added
+    graph_set = set(added) | lifted_by_hop(parents, sims, scores)
 
     # PageRank lane (opt-in): a second ORDERING, not a candidate source. Crash-safe like the
     # hop: any failure leaves ppr_stems empty and every list below keeps the reranker's order.
@@ -575,15 +664,15 @@ def main():
 
     # dense order by default; the cross-encoder runs only when asked (--rerank / SGM_RERANK=1)
     ce = load_reranker(dev) if rerank_enabled(argv=args) else None
-    def rerank(cand):
+    def rerank(cand, sc):
         if not ppr_stems:
-            return rerank_candidates(ce, query, cand, meta, sims=sims)
-        full = rerank_candidates(ce, query, cand, meta, topn=None, sims=sims)   # fusion needs the tail
+            return rerank_candidates(ce, query, cand, meta, sims=sc)
+        full = rerank_candidates(ce, query, cand, meta, topn=None, sims=sc)   # fusion needs the tail
         return fuse_ppr(full, meta, ppr_stems, TOPN)
 
     # --ab: run BOTH paths in ONE process, diff, log. Answers "does graph REALLY help?"
     if ab:
-        A = rerank(base_order); B = rerank(graph_order)
+        A = rerank(base_order, sims); B = rerank(graph_order, scores)
         a_paths = {meta[i]['path'] for i, _ in A}
         promoted = [(r, meta[i]['title']) for r, (i, _) in enumerate(B, 1)
                     if i in graph_set]                        # graph notes that reached top-N
@@ -643,11 +732,13 @@ def main():
     if gated:
         sys.stderr.write("wiki-graph gated OFF (entity-like query) -> Direct only, except superseded_by\n")
         sup_added = expand_1hop(sims, meta, base_order, only_superseded=True)
+        sup_parents = getattr(sup_added, 'parents', {})
         order = base_order + sup_added
-        graph_set = set(sup_added)
+        scores = blend_parent_scores(sims, sup_parents)   # only the replacement inherits
+        graph_set = set(sup_added) | lifted_by_hop(sup_parents, sims, scores)
     else:
         order = graph_order if graph else base_order
-    reranked = rerank(order)
+    reranked = rerank(order, scores if graph else sims)
     scope = 'all' + (' /graph+%d' % len(graph_set) if graph else '') + (' /ppr' if ppr_stems else '')
     lines = [f'QUERY: {query}', f'(scope={scope}; e5 {len(order)} files -> {"rerank" if ce is not None else "dense"}; {len(meta)} chunks)', '']
     if ask:

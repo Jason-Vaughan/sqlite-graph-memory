@@ -541,3 +541,203 @@ def test_pool_override_wires_topk_retrieve_without_changing_default():
                        capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     assert '1-hop                 1    15   40   15  True' in r.stdout
+
+
+# ------------------------------------------------------------------ 1-hop parent-weight promotion (issues #132 / #144)
+# Before/after numbers for the fix in brain_ask.py, on a gold set that ships with the repo:
+# tests/fixtures/synthetic_1hop_gold.jsonl holds the vault AND the questions, and the encoder
+# below is arithmetic, so anyone can rerun these metrics with no model, no index and no file
+# outside this checkout. The upstream review of the unmerged #144 asked for exactly that.
+import math  # noqa: E402
+import re  # noqa: E402
+
+import sqlite_graph_memory.brain_ask as ba  # noqa: E402
+
+FIXTURE = ROOT / 'tests' / 'fixtures' / 'synthetic_1hop_gold.jsonl'
+_TOKEN_RX = re.compile(r'[a-z0-9]+')
+
+
+def _tokens(text):
+    return set(_TOKEN_RX.findall(text.lower()))
+
+
+def _load_fixture():
+    rows = [json.loads(l) for l in FIXTURE.read_text(encoding='utf-8').splitlines() if l.strip()]
+    return [r for r in rows if r['kind'] == 'note'], [r for r in rows if r['kind'] == 'question']
+
+
+class _BagOfWordsEncoder:
+    """Deterministic stand-in for e5: a unit-normalised binary bag of words over the fixture's
+    own vocabulary. Cosine = shared words / sqrt(|q| |d|), so two texts with no word in common
+    score exactly 0.0 -- which is what makes a zero-overlap neighbour zero, not merely small."""
+
+    def __init__(self, texts):
+        self.index = {t: k for k, t in enumerate(sorted(set().union(*(_tokens(t) for t in texts))))}
+
+    def encode(self, texts, normalize_embeddings=True, convert_to_numpy=True):
+        out = np.zeros((len(texts), len(self.index)), dtype='float32')
+        for r, text in enumerate(texts):
+            for t in _tokens(re.sub(r'^(query|passage): ', '', text)):
+                if t in self.index:
+                    out[r, self.index[t]] = 1.0
+            norm = np.linalg.norm(out[r])
+            if norm:
+                out[r] /= norm
+        return out
+
+
+def _synthetic_index(tmp_path, notes, questions):
+    """Write the fixture's notes as a vault (frontmatter + heading + body) and embed one chunk
+    per note -> (emb, meta, encoder)."""
+    v = tmp_path / 'vault'
+    v.mkdir()
+    meta, texts = [], []
+    for n in notes:
+        fm = ['---', 'title: "%s"' % n['title']]
+        if n.get('superseded_by'):
+            fm.append('superseded_by: "[[%s]]"' % n['superseded_by'])
+        fm.append('---')
+        p = v / (n['stem'] + '.md')
+        p.write_text('\n'.join(fm) + '\n# %s\n\n%s\n' % (n['title'], n['body']), encoding='utf-8')
+        meta.append({'path': str(p), 'title': n['title'], 'snippet': n['body'][:200], 'date': ''})
+        texts.append(n['title'] + ' ' + n['body'])
+    enc = _BagOfWordsEncoder(texts + [q['query'] for q in questions])
+    return enc.encode(['passage: ' + t for t in texts]), meta, enc
+
+
+PROMOTION_CELLS = [
+    {'name': 'dense-only', 'hops': 0, 'topk': 60, 'weight': 0.0},
+    {'name': 'hop-w0.0-pool60', 'hops': 1, 'topk': 60, 'weight': 0.0},    # the pre-fix pipeline
+    {'name': 'hop-w0.0-pool12', 'hops': 1, 'topk': 12, 'weight': 0.0},
+    {'name': 'hop-w0.5-pool60', 'hops': 1, 'topk': 60, 'weight': 0.5},    # the fix, default pool
+    {'name': 'hop-w0.5-pool12', 'hops': 1, 'topk': 12, 'weight': 0.5},
+]
+
+
+def _score_promotion_cells(questions, cells, emb, meta, enc):
+    """run_ablation.score_grid's loop with the parent blend in it: one dense pass per question,
+    then every cell ranks its own pool. Rows carry the keys summarize_grid() aggregates;
+    `hop_applied` here means the hop admitted OR lifted at least one neighbour, because on a
+    vault smaller than the pool it admits nothing and lifting is all it does. Also returns
+    {(cell, query): ranked stems} so a test can compare rankings directly."""
+    by_base = ba.index_by_basename(meta)
+    stem_of = lambda i: Path(meta[i]['path']).stem.lower()
+    baseline = next(c['name'] for c in cells if c['hops'] == 0)
+    rows, rankings = [], {}
+    for g in questions:
+        sims = ba.query_sims(enc, emb, g['query'])
+        gated = ba.looks_like_entity(g['query'])
+        for c in cells:
+            base = ba.retrieve_candidates(sims, meta, topk=c['topk'])
+            parents, added, scores = {}, [], sims
+            if c['hops']:
+                # Gated queries still follow superseded_by, exactly as brain_ask.main() does.
+                added = ba.expand_1hop(sims, meta, base, by_base, only_superseded=gated)
+                parents = added.parents
+                scores = ba.blend_parent_scores(sims, parents, weight=c['weight'])
+            scored = ba.rerank_candidates(None, g['query'], base + added, meta, sims=scores)
+            ranked = [stem_of(i) for i, _ in scored]
+            rankings[(c['name'], g['query'])] = ranked
+            rows.append({'cell': c['name'], 'cls': g['cls'],
+                         'recall': recall_at(ranked, g['gold']),
+                         'mrr': mrr_at(ranked, g['gold']),
+                         'ndcg': ndcg_at(ranked, g['gold']),
+                         'gated': gated,
+                         'hop_applied': bool(added) or bool(ba.lifted_by_hop(parents, sims, scores)),
+                         'rank_changed': ranked != rankings[(baseline, g['query'])]})
+    return rows, rankings
+
+
+def test_synthetic_1hop_fixture_is_self_contained_and_zero_overlap_by_construction():
+    notes, questions = _load_fixture()
+    by_stem = {n['stem']: n for n in notes}
+    assert len(by_stem) == len(notes) == 32
+    assert len(questions) == 18
+    assert {q['cls'] for q in questions} == {'bridge', 'body', 'temporal'}
+    for q in questions:
+        assert q['src'] in by_stem and all(g in by_stem for g in q['gold'])
+        if q['cls'] in ('bridge', 'temporal'):
+            for g in q['gold']:
+                assert not (_tokens(q['query']) & _tokens(by_stem[g]['title'] + ' ' + by_stem[g]['body'])), (q, g)
+        if q['cls'] == 'bridge':
+            assert '[[%s]]' % q['gold'][0] in by_stem[q['src']]['body']
+        if q['cls'] == 'temporal':
+            assert by_stem[q['src']]['superseded_by'] == q['gold'][0]
+        if q['cls'] == 'body':
+            assert q['gold'] == [q['src']]
+    entity_shaped = [q for q in questions if ba.looks_like_entity(q['query'])]
+    assert [q['cls'] for q in entity_shaped] == ['temporal']     # one question exercises the gated path
+
+
+def test_zero_overlap_gold_scores_exactly_zero_under_the_bag_of_words_encoder(tmp_path):
+    notes, questions = _load_fixture()
+    emb, meta, enc = _synthetic_index(tmp_path, notes, questions)
+    stem_at = {Path(m['path']).stem: i for i, m in enumerate(meta)}
+    for q in questions:
+        sims = ba.query_sims(enc, emb, q['query'])
+        if q['cls'] in ('bridge', 'temporal'):
+            assert float(sims[stem_at[q['gold'][0]]]) == 0.0
+        assert stem_at[q['src']] == int(np.argmax(sims))           # the seed leads the dense order
+
+
+def test_parent_weight_promotion_before_and_after_on_the_synthetic_gold(tmp_path):
+    """The before/after table for #132 / #144, reproducible offline.
+
+    Before (dense-only, and the hop with weight 0 -- the pre-fix pipeline): every bridge and
+    temporal gold sits at 0.0 behind fourteen distractors, so Recall@12 is 0 whether the hop
+    admitted it (pool 12) or found it already in the pool (pool 60, where the hop is inert:
+    hop_applied_rate 0). After (weight 0.5): each one lands at rank 2 behind its seed, so
+    Recall@12 is 1.0, MRR 0.5 and nDCG@12 1/log2(3); body questions keep their seed at rank 1
+    (no regression) while rank_churn reads 1.0 -- the hop reordered the page without moving
+    the gold, which is the #93 case the churn column exists for."""
+    notes, questions = _load_fixture()
+    emb, meta, enc = _synthetic_index(tmp_path, notes, questions)
+    rows, _ = _score_promotion_cells(questions, PROMOTION_CELLS, emb, meta, enc)
+    summary = summarize_grid(rows, PROMOTION_CELLS, ['bridge', 'body', 'temporal'])
+    print('\n' + format_markdown(summary))          # the table a reviewer can paste (pytest -s)
+    s = {(r['cell'], r['class']): r for r in summary}
+    rank2 = 1 / math.log2(3)
+
+    for cell in ('dense-only', 'hop-w0.0-pool60', 'hop-w0.0-pool12'):              # before
+        for cls in ('bridge', 'temporal'):
+            assert (s[cell, cls]['recall'], s[cell, cls]['mrr'], s[cell, cls]['ndcg']) == (0.0, 0.0, 0.0)
+        assert s[cell, 'overall']['recall'] == pytest.approx(8 / 18)
+        assert s[cell, 'overall']['rank_churn'] == 0.0
+    assert s['hop-w0.0-pool60', 'overall']['hop_applied_rate'] == 0.0    # inert: nothing admitted, nothing lifted
+    assert s['hop-w0.0-pool12', 'overall']['hop_applied_rate'] == 1.0    # admitted, then buried at rank 13
+
+    for cell in ('hop-w0.5-pool60', 'hop-w0.5-pool12'):                             # after
+        for cls in ('bridge', 'temporal'):
+            assert s[cell, cls]['recall'] == 1.0
+            assert s[cell, cls]['mrr'] == pytest.approx(0.5)
+            assert s[cell, cls]['ndcg'] == pytest.approx(rank2)
+        assert s[cell, 'overall']['recall'] == 1.0
+        assert s[cell, 'overall']['mrr'] == pytest.approx(13 / 18)
+        assert s[cell, 'overall']['ndcg'] == pytest.approx((10 * rank2 + 8) / 18)
+        assert s[cell, 'overall']['delta_ndcg'] == pytest.approx((10 * rank2 + 8) / 18 - 8 / 18)
+        assert s[cell, 'overall']['hop_applied_rate'] == 1.0
+        assert s[cell, 'overall']['rank_churn'] == 1.0
+
+    for cell in [c['name'] for c in PROMOTION_CELLS]:                                # no regression
+        assert (s[cell, 'body']['recall'], s[cell, 'body']['mrr'], s[cell, 'body']['ndcg']) == (1.0, 1.0, 1.0)
+    assert s['hop-w0.5-pool60', 'body']['rank_churn'] == 1.0
+    assert s['hop-w0.5-pool60', 'body']['delta_ndcg'] == 0.0
+    assert s['hop-w0.5-pool60', 'temporal']['gate_rate'] == 0.5          # the entity-shaped question ran gated
+
+
+def test_weight_zero_is_the_pre_fix_pipeline_exactly(tmp_path):
+    """The literal old calls (expand_1hop's list, rerank_candidates on raw sims) rank every
+    question exactly as the weight-0 cells do: the fix is a pure addition, off at 0."""
+    notes, questions = _load_fixture()
+    emb, meta, enc = _synthetic_index(tmp_path, notes, questions)
+    _, rankings = _score_promotion_cells(questions, PROMOTION_CELLS, emb, meta, enc)
+    by_base = ba.index_by_basename(meta)
+    stem_of = lambda i: Path(meta[i]['path']).stem.lower()
+    for g in questions:
+        sims = ba.query_sims(enc, emb, g['query'])
+        gated = ba.looks_like_entity(g['query'])
+        for topk in (60, 12):
+            base = ba.retrieve_candidates(sims, meta, topk=topk)
+            added = ba.expand_1hop(sims, meta, base, by_base, only_superseded=gated)
+            old = [stem_of(i) for i, _ in ba.rerank_candidates(None, g['query'], base + added, meta, sims=sims)]
+            assert old == rankings[('hop-w0.0-pool%d' % topk, g['query'])]
