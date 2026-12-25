@@ -12,8 +12,8 @@ the trap vault from `tests/test_lexical_trap_lineage.py`); no real or private no
 
 ## 0. Prep checklist (T-1 day, then again T-1 hour)
 
-- [ ] The demo commit must contain fork PRs #8, #9 and #11: the `tangleclaw-style` numbers below are the v2
-      row from #9. If block F prints `0.768  0.790`, #9 is missing from the checkout.
+- [ ] The demo commit must be the fork's `main` at `f4477b2` or later (it contains PRs #8, #9 and #11). If
+      block F prints `0.768  0.790`, the checkout is older and still has the v1 `tangleclaw-style` row.
 - [ ] Clone at the demo commit, `cd` into the repo root. Python 3.12 virtualenv:
       `pip install -e . pytest` (numpy and pytest are all the core demo needs).
 - [ ] Terminal: 100 columns x 30 rows, font 18+, dark theme. `export TQDM_DISABLE=1 SGM_NO_STAR_PROMPT=1`.
@@ -223,14 +223,18 @@ ok   tangleclaw-style reproduces
 
 Say: TangleClaw is a multi-session agent orchestrator; its continuity notes and rulings are markdown with
 `superseded_by` lineage, and `#3700` is cross-session history search for them. The design is a clean-room
-copy of the pattern this bench measured: SQLite FTS5 and BM25 over whole notes, one hop of typed links,
+copy of the pattern this bench measured: keyword ranking over whole notes, one hop of typed links,
 `superseded_by` lineage so a replaced ruling is flagged historical instead of returned as truth, an
 abstention gate for names the corpus never saw, zero embedding model by default, and a reproduce gate with
 tolerance zero so a number on a dashboard is a number someone can recompute. The `tangleclaw-style` row on
-this board is that recipe, written in Python and reproduced in CI: R@5 0.80, 10 of 10 on replaced decisions,
-10 of 10 abstaining on absent entities, and no correct answer on paraphrase (R@5 0.20). The dense baseline
-wins recall (0.93) and loses abstention (0.18). Phase 1 of `#3700` is a pull request under review
-(TangleClaw PR #4136); say "in review", not "shipped".
+this board is that recipe in Python: one Okapi BM25 ranker plus one-hop promotion. You just watched it
+reproduce with zero drift. R@5 0.80, 10 of 10 on replaced decisions, 10 of 10 abstaining on absent entities,
+and no correct answer on paraphrase (R@5 0.20). The dense baseline wins recall (0.93) and loses abstention
+(0.18). Phase 1 of `#3700` is a pull request under review (TangleClaw PR #4136); say "in review", not
+"shipped".
+
+If asked about FTS5: SQLite's own FTS5 rank is an optional setting of the adapter (`ranker='fts5'`), used
+instead of BM25. The two are never fused.
 
 ### 13:00 Block G: optional closer (1 min, only if the T-1 prep passed offline)
 
@@ -311,8 +315,11 @@ turns 9 of the 21 tests red.
   why dense retrieval finds the entry points and the hand-written links do the association. The lexical rows
   are the honest floor, not the recommendation.
 - **"How do I know these numbers are real?"** Every result file carries per-question outputs, the vault
-  and question hashes, and CI reruns the adapter and fails on any drift (`--tolerance 0`). You just saw
-  it: `0/91 questions changed`.
+  and question hashes. The rerun you just watched allows no drift at all (`--tolerance 0`):
+  `0/91 questions changed`. The `bench` workflow, enabled on the fork's `main`, recomputes every board number
+  from those outputs, reruns `bm25` at tolerance 0, and reruns the other rows in `bench/ci_reproduced.txt`,
+  `tangleclaw-style` included, at tolerance 0.02 on the averages. Even there, one changed question out of 91
+  fails the run.
 - **"Upstream GitHub is 404, is the project dead?"** PyPI 0.3.12 shipped on 2026-12-21. The fork has a
   file-level delta audit and a rebase map (`docs/v0312-upstream-delta-audit.md`); nothing in the
   retrieval pipeline functions changed between the audited fork commit (`b0b17e0`) and 0.3.12. The fork's
