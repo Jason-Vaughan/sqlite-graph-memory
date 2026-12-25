@@ -12,6 +12,7 @@ license = { file = "LICENSE" }
 authors = [
   { name = "Anton Dziatkovskii" },
   { name = "Vardhman Gupta" },
+  { name = "Jason Vaughan" },
 ]
 keywords = [
   "graph-rag",

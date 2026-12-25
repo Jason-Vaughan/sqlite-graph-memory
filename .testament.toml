@@ -1,0 +1,27 @@
+# How Testament (`testament run`) runs this repo's pytest suite on its pool. Nothing
+# machine-specific belongs here: the coordinator's address and keys live in each machine's
+# own ~/.config/testament.
+#
+# The image installs what .github/workflows/tests.yml does: numpy and pytest. The suite needs
+# no model download, so the optional extras stay out and their tests skip, as in CI.
+manifest_version = 2
+name = "sqlite-graph-memory"
+executor = "container"
+# pythonpath: the pool splits the suite across processes, and tests/test_rerank_default.py
+# imports the package without adding src/ itself. In one process another test file does it first.
+command = ["python", "-m", "pytest", "-o", "pythonpath=src"]
+default_selection = ["tests/"]
+env_inputs = [".devcontainer/Dockerfile", "pyproject.toml"]
+
+[image]
+dockerfile = ".devcontainer/Dockerfile"
+inputs = [".devcontainer/Dockerfile"]
+
+[setup]
+# Nothing to install: the tests import from src/, and the image holds the dependencies.
+steps = []
+
+[git]
+# tests/test_changelog_released.py reads CHANGELOG.md at every release tag. Without the tags
+# it skips, and the guard is blind.
+tags = ["v[0-9]*"]
