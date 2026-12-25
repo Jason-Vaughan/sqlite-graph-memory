@@ -161,8 +161,11 @@ def _setup(filename, vault, work_dir):
     adapter = mod.make()
     work_dir.mkdir(parents=True, exist_ok=True)
     adapter.setup(vault, work_dir)
-    if MUTANT and hasattr(adapter, 'meta_map'):
+    if MUTANT and filename == 'tangleclaw.py':
         # RED-FIRST mutant: forget every note's status / superseded_by. Lexical scores untouched.
+        # Only this adapter reads lineage. If it renames meta_map, fail here: a mutant that
+        # silently stops biting would leave the suite green for the wrong reason.
+        assert hasattr(adapter, 'meta_map'), 'tangleclaw.py has no meta_map: update the LINEAGE_MUTANT switch'
         adapter.meta_map = {k: ('', '') for k in adapter.meta_map}
     return mod, adapter
 
@@ -231,7 +234,8 @@ def test_lineage_promotes_the_replacement_and_answers_current(trap_vault, tmp_pa
 
 def test_frontmatter_lineage_is_the_only_difference(trap_vault, tmp_path):
     """Delete the two lineage lines from the outdated note and tangleclaw-style gives the same
-    wrong answer as FTS5: nothing else in the adapter knows which decision is current."""
+    wrong answer as FTS5: nothing else in the adapter knows which decision is current. Only the
+    order of the two decisions is pinned: a linked note (the project page) may rank between them."""
     stripped = tmp_path / 'stripped'
     stripped.mkdir()
     for p in trap_vault.glob('*.md'):
@@ -241,7 +245,8 @@ def test_frontmatter_lineage_is_the_only_difference(trap_vault, tmp_path):
             assert 'superseded' not in text
         (stripped / p.name).write_text(text, encoding='utf-8')
     out = _ask('tangleclaw.py', stripped, tmp_path, CURRENT_Q)
-    assert out['retrieved'][:2] == [OLD, NEW]
+    retrieved = out['retrieved']
+    assert NEW in retrieved[:5] and retrieved.index(OLD) < retrieved.index(NEW)
     assert ORIGINAL_ANSWER in out['answer'] and CURRENT_ANSWER not in out['answer']
 
 
@@ -285,21 +290,27 @@ def test_supersession_chain_resolves_to_the_current_decision(tmp_path):
 
 
 def test_supersession_chain_is_followed_one_hop_only(tmp_path):
-    """What actually happens on a chain today, so the limitation is visible, not hidden."""
+    """What actually happens on a chain today, so the limitation is visible, not hidden: the
+    ranking promotes the middle decision, not the current one. The quoted answer depends on the
+    adapter version: v1 reads the top note (the middle deadline); v2 drops every superseded note
+    from the answer pool, so it quotes the current one. Neither may quote the original deadline."""
     vault = write_trap_vault(tmp_path / 'chain', chain=True)
     out = _ask('tangleclaw.py', vault, tmp_path, CURRENT_Q)
     if MUTANT:
         pytest.skip('documents lineage behaviour; meaningless with the lineage erased')
-    assert out['retrieved'][:3] == [MID, OLD, NEW]
-    assert MID_ANSWER in out['answer'] and CURRENT_ANSWER not in out['answer']
+    retrieved = out['retrieved']
+    assert retrieved[0] == MID and retrieved.index(OLD) < retrieved.index(NEW)
+    assert (MID_ANSWER in out['answer']) != (CURRENT_ANSWER in out['answer'])
+    assert ORIGINAL_ANSWER not in out['answer']
 
 
 def test_dangling_superseded_by_never_crashes_and_never_promotes(tmp_path):
-    """A target that is not in the vault is ignored: lexical order stands, so the answer is
-    the outdated one. No exception, no empty result."""
+    """A target that is not in the vault is ignored: the outdated note stays ahead of the
+    current one, so the answer is the outdated one. No exception, no empty result."""
     vault = write_trap_vault(tmp_path / 'dangling', dangling=True)
     out = _ask('tangleclaw.py', vault, tmp_path, CURRENT_Q)
-    assert out['retrieved'][:2] == [OLD, NEW]
+    retrieved = out['retrieved']
+    assert NEW in retrieved[:5] and retrieved.index(OLD) < retrieved.index(NEW)
     assert ORIGINAL_ANSWER in out['answer']
 
 
