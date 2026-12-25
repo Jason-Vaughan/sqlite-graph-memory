@@ -2,9 +2,12 @@
 """The bench's scorer and gate, without any model: the parts every submission relies on."""
 import copy
 import json
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'bench'))
@@ -377,3 +380,107 @@ def test_tangleclaw_lineage_beats_lexical_trap(tmp_path):
     past = adapter.ask('What deadline was originally set for Project Gannet?')
     assert past['retrieved'][0] == 'decision-2025-03-06-gannet-deadline'
     assert '17 February 2026' in past['answer'], past
+
+
+# --------------------------------------------------------------------------- adapter teardown
+# Parity with upstream v0.3.10 (#138, closes #125): an adapter lets go of its workspace BEFORE run.py
+# removes it. On Windows an open tangleclaw.db made the removal fail with WinError 32, which also
+# hid the real benchmark error. Every test below fails on main @ f4477b2.
+
+def _run_bench(monkeypatch, tmp_path, name, adapter):
+    """bench/run.py main() on one question, with `adapter` in place of the one `name` would build."""
+    import types
+    import run as bench_run
+    path = ROOT / 'bench' / 'adapters' / 'template.py'
+    mod = types.SimpleNamespace(make=lambda **_: adapter)
+    monkeypatch.setattr(bench_run, 'find_system', lambda _: (path, mod, {}))
+    monkeypatch.setattr(bench_run.tempfile, 'tempdir', str(tmp_path))
+    monkeypatch.setattr(sys, 'argv', ['run.py', '--system', name, '--limit', '1'])
+    return bench_run.main()
+
+
+@pytest.mark.parametrize('failure', [None, 'setup', 'ask'])
+@pytest.mark.parametrize('module,system', [('tangleclaw', 'tangleclaw-style'), ('sqlite_fts5', 'sqlite-fts5')])
+def test_benchmark_closes_sqlite_workspace(monkeypatch, tmp_path, module, system, failure):
+    """Upstream's test_benchmark_closes_tangleclaw_workspace, run on both adapters that keep a
+    database open in the workspace: the connection is closed and the workspace is gone, whether the
+    run succeeds or setup() / ask() raises, and the error that reaches the user is the real one."""
+    mod = _load_adapter(module)
+    adapter = mod.make(**mod.SYSTEMS[system])
+    setup, ask = adapter.setup, adapter.ask
+    seen = {}
+
+    def setup_and_record(vault, work):
+        setup(vault, work)
+        seen['con'], seen['work'] = adapter.con, work
+        if failure == 'setup':
+            raise RuntimeError('setup failed')
+
+    def ask_or_fail(question):
+        if failure == 'ask':
+            raise RuntimeError('ask failed')
+        return ask(question)
+
+    monkeypatch.setattr(adapter, 'setup', setup_and_record)
+    monkeypatch.setattr(adapter, 'ask', ask_or_fail)
+    try:
+        if failure is None:
+            assert _run_bench(monkeypatch, tmp_path, system, adapter) == 0
+        else:
+            with pytest.raises(RuntimeError, match='%s failed' % failure):
+                _run_bench(monkeypatch, tmp_path, system, adapter)
+        assert not seen['work'].exists()
+        with pytest.raises(sqlite3.ProgrammingError, match='closed database'):
+            seen['con'].execute('SELECT 1')
+    finally:
+        if 'con' in seen:
+            seen['con'].close()
+
+
+class _HookAdapter:
+    """A synthetic adapter that writes down what its cleanup hook could still see."""
+
+    def __init__(self, failure=None, hook='teardown', hook_error=None):
+        self.failure, self.hook_error, self.calls = failure, hook_error, []
+        setattr(self, hook, self._clean_up)
+
+    def setup(self, vault_dir, work_dir):
+        self.work = work_dir
+        if self.failure == 'setup':
+            raise RuntimeError('setup failed')
+
+    def ask(self, question):
+        if self.failure == 'ask':
+            raise RuntimeError('ask failed')
+        return {'retrieved': [], 'answer': None, 'citations': []}
+
+    def _clean_up(self):
+        self.calls.append(self.work.exists())
+        if self.hook_error:
+            raise OSError(self.hook_error)
+
+
+@pytest.mark.parametrize('hook', ['teardown', 'close'])
+@pytest.mark.parametrize('failure', [None, 'setup', 'ask'])
+def test_adapter_hook_runs_once_before_the_workspace_is_removed(monkeypatch, tmp_path, failure, hook):
+    adapter = _HookAdapter(failure, hook)
+    if failure is None:
+        assert _run_bench(monkeypatch, tmp_path, 'hooked', adapter) == 0
+    else:
+        with pytest.raises(RuntimeError, match='%s failed' % failure):
+            _run_bench(monkeypatch, tmp_path, 'hooked', adapter)
+    assert adapter.calls == [True], 'the hook must run exactly once, while the workspace still exists'
+    assert not adapter.work.exists()
+
+
+@pytest.mark.parametrize('failure', ['setup', 'ask'])
+def test_a_failing_teardown_does_not_hide_the_benchmark_error(monkeypatch, tmp_path, capsys, failure):
+    adapter = _HookAdapter(failure, hook_error='handle is stuck')
+    with pytest.raises(RuntimeError, match='%s failed' % failure):
+        _run_bench(monkeypatch, tmp_path, 'hooked', adapter)
+    assert 'handle is stuck' in capsys.readouterr().err, 'the second problem is reported, not swallowed'
+
+
+def test_a_failing_teardown_after_a_good_run_is_an_error(monkeypatch, tmp_path):
+    with pytest.raises(OSError, match='handle is stuck'):
+        _run_bench(monkeypatch, tmp_path, 'hooked', _HookAdapter(hook_error='handle is stuck'))

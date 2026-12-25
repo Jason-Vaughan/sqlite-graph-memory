@@ -14,9 +14,11 @@ template.py). The result goes to bench/results/<name>.json, then:
     python bench/validate.py         # what CI runs on your pull request
 """
 import argparse
+import contextlib
 import datetime
 import importlib.util
 import json
+import sqlite3
 import sys
 import tempfile
 import time
@@ -76,6 +78,38 @@ def find_system(name):
     sys.exit('no adapter exposes a system named %r — see `python bench/run.py --list`' % name)
 
 
+def tear_down(adapter):
+    """Make an adapter let go of its workspace: call its optional teardown() (or close()).
+
+    An adapter without either gets the sqlite3 connections it holds as attributes closed, since an
+    open database file is what blocks the removal of the workspace on Windows."""
+    for name in ('teardown', 'close'):
+        hook = getattr(adapter, name, None)
+        if callable(hook):
+            hook()
+            return
+    for value in list(getattr(adapter, '__dict__', {}).values()):
+        if isinstance(value, sqlite3.Connection):
+            value.close()
+
+
+@contextlib.contextmanager
+def torn_down(adapter):
+    """Run tear_down() on the way out, also when setup() or ask() raised.
+
+    A teardown that fails after such an error is only reported, so the benchmark's own error is the
+    one that propagates. After a good run it is raised."""
+    try:
+        yield adapter
+    except BaseException:
+        try:
+            tear_down(adapter)
+        except Exception as e:
+            sys.stderr.write('adapter teardown failed too: %s: %s\n' % (type(e).__name__, e))
+        raise
+    tear_down(adapter)
+
+
 def print_table(m):
     o = m['overall']
     print('\n%-18s %5s %6s %6s %7s %8s %8s %8s %7s' % ('class', 'n', 'R@5', 'R@10', 'ans', 'cite_vb', 'faithful', 'abstain', 'f_abst'))
@@ -116,7 +150,8 @@ def main():
     adapter = mod.make(**kwargs)
 
     t0 = time.time()
-    with tempfile.TemporaryDirectory() as work:
+    # Exits right to left: the adapter closes its files first, then the workspace is removed.
+    with tempfile.TemporaryDirectory() as work, torn_down(adapter):
         adapter.setup(bc.VAULT, Path(work))
         t_setup = time.time() - t0
         per_q = []
