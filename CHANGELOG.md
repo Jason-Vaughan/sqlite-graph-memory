@@ -6,6 +6,12 @@ recorded after the fact rather than backdated to look contemporaneous.
 
 ## Unreleased
 
+**Recall: a linked note now ranks by its link, not only by its own words.** With the rerank off (the default since v0.3.7), a one-hop neighbour that shares no words with the question entered the pool and stayed at the bottom of it. Each neighbour now scores at least half of the note that links to it, `max(own, 0.5 * seed)`, so the lift never puts it above that note. `BRAIN_PARENT_WEIGHT` changes the weight from 0 to 1, and 0 restores the old order. The `superseded_by` replacement gets the same lift when the entity gate is on. Fixes the ranking reported in #132 and #144. Thanks @Jason-Vaughan (fork PR #11).
+
+**Bench: `tangleclaw-style` v2.** One lexical ranker (Okapi BM25; SQLite's FTS5 rank is an option, not a second vote) plus one-hop promotion, `own + 0.5 * seed`, that also admits linked notes with no matching word. The entity gate matches whole words, and a superseded note can no longer supply the quoted answer. R@5 0.768 -> 0.804, R@10 0.790 -> 0.804, paraphrase R@5 0.00 -> 0.20; paraphrase answers stay at 0.00, and answer accuracy (0.42) and abstention (0.45) are unchanged. Thanks @Jason-Vaughan (fork PR #9).
+
+**Tests and docs: where `superseded_by` beats plain term matching.** `tests/test_lexical_trap_lineage.py` builds a synthetic vault whose outdated decision repeats the question's words at least three times as often as its replacement: BM25 and FTS5 answer with the stale date, the lineage answers with the current one, and the one-hop ranking limit on longer chains is pinned as an expected failure. `docs/v0312-upstream-delta-audit.md` maps this fork's `b0b17e0` to PyPI 0.3.12, and `docs/agent-reliability-night-2027-01-11.md` is a 15-minute terminal runbook. Thanks @Jason-Vaughan (fork PR #8).
+
 **Bench: `mempalace` row.** MemPalace 3.11.0 with its defaults (`miner.mine()` projects mode, ChromaDB default embedder, `search_memories(n_results=20)`, no LLM) under the shared extractive answer floor. R@5 0.82, answer 0.42; it never abstains on the 22 questions with no answer in the vault (0.00). Self-reported for now: the adapter needs no API key, so it can join the CI reproduce job.
 
 **Bench: `plain-rag` reference row.** Dense cosine-only baseline (`multilingual-e5-base` over 1200-char chunks, `topk=60`, no graph hop and no cross-encoder reranker) reproduced in CI, isolating what reranking and wikilink expansion change on `memory-bench`. Thanks @Jason-Vaughan (#91), who picked up #21.
@@ -42,11 +48,13 @@ Registry with this release.
 
 ## v0.3.6 - 2026-11-03
 
+<!-- edited after release: the GitHub account bfs2021 no longer exists, so the handle is kept as plain text instead of a dead mention -->
+
 **Light backend: recall without torch.** New extra `[lite]` runs the same two models (multilingual-e5-base and the mMiniLMv2 reranker) on ONNX Runtime from their official ONNX exports: 155 MB installed instead of ~2 GB, and on the hub one MCP recall took 7.0 s instead of 33.8 s through torch, with the same hits and scores (embeddings agree to 3e-7). It is picked automatically when installed; `SGM_BACKEND=torch|onnx` forces either, and an index built by one backend works with the other. `pick_device()` no longer imports torch on this path: on a Windows CPU laptop that import alone took 44 s and pushed the first MCP call past the client's tool timeout (2026-11-01). Models stay in the persistent Hugging Face cache (`SGM_MODEL_CACHE` overrides), and `sgm-index` fetches the reranker too, so the first recall is not also a download. `sgm-doctor` reports the light backend. Install commands in README keep `[embeddings]` until `[lite]` is on PyPI.
 
 **`sgm-turnstate-show`: a corrupt ledger gets one line, not a traceback.** When `TURNSTATE_DB` is not a SQLite file the command now prints `not a database: <path>` on stderr and exits 1, leaving the file untouched; a missing ledger keeps its friendly line. Thanks @ShahadatTest (#77), who picked up #74.
 
-**`sgm-stats`: a wikilink inside inline code is no longer a graph edge.** `_links_in` already ignored fenced blocks; it now ignores inline code spans too, so an example like `` `[[x]]` `` stops inflating the link counts. Thanks @bfs2021 (#78), who picked up #72.
+**`sgm-stats`: a wikilink inside inline code is no longer a graph edge.** `_links_in` already ignored fenced blocks; it now ignores inline code spans too, so an example like `` `[[x]]` `` stops inflating the link counts. Thanks to bfs2021 (#78), who picked up #72.
 
 **`sgm-stats --json` on an empty folder prints JSON.** A cron script that parses the output now gets an object with `verdict: fail`, `exit_code: 2` and an `error` field instead of plain text; the exit code stays 2 and plain mode is unchanged. Thanks @sharmao07 (#79), who picked up #73.
 

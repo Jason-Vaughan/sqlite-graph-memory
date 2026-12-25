@@ -291,17 +291,16 @@ def test_supersession_chain_resolves_to_the_current_decision(tmp_path):
 
 def test_supersession_chain_is_followed_one_hop_only(tmp_path):
     """What actually happens on a chain today, so the limitation is visible, not hidden: the
-    ranking promotes the middle decision, not the current one. The quoted answer depends on the
-    adapter version: v1 reads the top note (the middle deadline); v2 drops every superseded note
-    from the answer pool, so it quotes the current one. Neither may quote the original deadline."""
+    ranking promotes the middle decision, not the current one. The answer is right anyway, because
+    the adapter drops every superseded note from the answer pool and quotes the current one."""
     vault = write_trap_vault(tmp_path / 'chain', chain=True)
     out = _ask('tangleclaw.py', vault, tmp_path, CURRENT_Q)
     if MUTANT:
         pytest.skip('documents lineage behaviour; meaningless with the lineage erased')
     retrieved = out['retrieved']
     assert retrieved[0] == MID and retrieved.index(OLD) < retrieved.index(NEW)
-    assert (MID_ANSWER in out['answer']) != (CURRENT_ANSWER in out['answer'])
-    assert ORIGINAL_ANSWER not in out['answer']
+    assert CURRENT_ANSWER in out['answer']
+    assert MID_ANSWER not in out['answer'] and ORIGINAL_ANSWER not in out['answer']
 
 
 def test_dangling_superseded_by_never_crashes_and_never_promotes(tmp_path):
