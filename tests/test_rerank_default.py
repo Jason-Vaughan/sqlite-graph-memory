@@ -3,10 +3,14 @@
 Why: on long queries the mmarco cross-encoder lowered recall (DolphinBench Riley slice,
 1000 sessions: R@5 0.61 dense vs 0.48 reranked), so 0.3.7 turned it off by default.
 """
+import sys
+from pathlib import Path
+
 import numpy as np
 import pytest
 
-from sqlite_graph_memory import brain_ask as ba
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from sqlite_graph_memory import brain_ask as ba  # noqa: E402
 
 
 def test_rerank_is_off_by_default():
