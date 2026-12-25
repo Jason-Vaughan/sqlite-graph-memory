@@ -180,6 +180,23 @@ def test_brain_ask_hooks_survive_a_missing_module(monkeypatch, capsys):
     assert 'fell back' in capsys.readouterr().err
 
 
+# ------------------------------------------------------------------ wikilink targets
+def test_folder_qualified_and_md_targets_are_edges(tmp_path):
+    """[[projects/alpha]] and [[alpha.md]] resolve like the 1-hop lane (issue #103)."""
+    (tmp_path / 'projects').mkdir()
+    (tmp_path / 'projects' / 'alpha.md').write_text('# alpha\n', encoding='utf-8')
+    (tmp_path / 'hub.md').write_text('see [[projects/alpha]] and [[alpha.md]]\n', encoding='utf-8')
+    (tmp_path / 'wrong.md').write_text('see [[other/alpha]]\n', encoding='utf-8')
+    meta = [{'path': str(tmp_path / 'hub.md'), 'sha': 'hub'},
+            {'path': str(tmp_path / 'projects' / 'alpha.md'), 'sha': 'alpha'},
+            {'path': str(tmp_path / 'wrong.md'), 'sha': 'wrong'}]
+    g = ppr.build(meta)
+    assert g.stems == ['hub', 'alpha', 'wrong']
+    assert g.n_edges == 1
+    assert g.indices.tolist() == [g.idx['alpha']]
+    assert g.indptr.tolist() == [0, 1, 1, 1]
+
+
 # ------------------------------------------------------------------ the graph mode is untouched
 class _FakeCE:
     def predict(self, pairs):
@@ -201,3 +218,36 @@ def test_summarize_reports_ppr_as_its_own_mode():
     assert ('bridge', 'ppr') in summarize(rows)
     rows[0]['res'].pop('ppr')
     assert ('bridge', 'ppr') not in summarize(rows)
+
+
+# ------------------------------------------------------------------ parity with the 1-hop lane
+def _target_vault(tmp_path, target):
+    """hub.md links to `target`; `alpha` exists only as projects/alpha.md."""
+    (tmp_path / 'projects').mkdir()
+    (tmp_path / 'projects' / 'alpha.md').write_text('# alpha\n', encoding='utf-8')
+    (tmp_path / 'hub.md').write_text('see [[%s]]\n' % target, encoding='utf-8')
+    (tmp_path / 'lone.md').write_text('# lone\n', encoding='utf-8')
+    return [{'path': str(tmp_path / rel), 'sha': rel}
+            for rel in ('hub.md', 'projects/alpha.md', 'lone.md')]
+
+
+RESOLVES = ['projects/alpha', 'alpha.md', 'projects/alpha.md', 'Projects/Alpha.MD',
+            'projects\\alpha', '/projects/alpha', 'projects/alpha|the plan',
+            'projects/alpha#Goals', 'alpha.md#Goals', 'projects/alpha.md#Goals|the plan']
+UNRESOLVED = ['other/alpha', 'jects/alpha', 'other/alpha.md', 'missing.md', 'projects/', '.md', '/']
+
+
+@pytest.mark.parametrize('target', RESOLVES)
+def test_link_to_a_note_in_a_folder_reaches_the_lane(tmp_path, target):
+    # The hub is the only seed, so `alpha` can enter the lane only through the link.
+    meta = _target_vault(tmp_path, target)
+    assert ppr.ppr_file_order(meta, np.array([0.9, 0.1, 0.1]), [0]) == ['hub', 'alpha']
+
+
+@pytest.mark.parametrize('target', ['alpha'] + RESOLVES + UNRESOLVED)
+def test_ppr_and_the_1hop_lane_follow_the_same_links(tmp_path, target):
+    meta = _target_vault(tmp_path, target)
+    g = ppr.build(meta)
+    hop = ba.expand_1hop(np.array([0.9, 0.1, 0.1]), meta, [0])
+    assert [g.stems[v] for v in g.indices] == [Path(meta[j]['path']).stem for j in hop]
+    assert g.n_edges == (0 if target in UNRESOLVED else 1)
