@@ -27,13 +27,15 @@ def check_python(version=None):
 def check_numpy():
     try:
         import numpy
-    except ModuleNotFoundError:
-        return FAIL, 'numpy is not installed.', 'pip install sqlite-graph-memory'
-    except Exception as exc:  # installed but broken: wrong build, half-removed package
+        version = numpy.__version__    # a half-removed package imports, but as an empty namespace
+    except Exception as exc:
+        if isinstance(exc, ModuleNotFoundError) and exc.name == 'numpy':
+            return FAIL, 'numpy is not installed.', 'pip install sqlite-graph-memory'
         lines = str(exc).strip().splitlines()   # numpy's own message starts with blank lines
-        return FAIL, 'numpy fails to import (%s: %s).' % (type(exc).__name__, lines[0] if lines else ''), \
+        return FAIL, 'numpy is installed but broken (%s: %s).' % (
+            type(exc).__name__, lines[0] if lines else ''), \
             'Reinstall in a fresh virtualenv: pip install --force-reinstall numpy'
-    return OK, 'numpy %s.' % numpy.__version__, ''
+    return OK, 'numpy %s.' % version, ''
 
 
 def _intel_mac(system=None, machine=None):
@@ -138,6 +140,9 @@ def check_index(index_dir=None):
     if emb.exists() != meta.exists():
         left = meta.name if emb.exists() else emb.name
         return FAIL, 'The index is half there: %s is missing.' % left, 'Rebuild it: sgm-index /path/to/your/notes'
+    if check_numpy()[0] != OK:    # says nothing about the index, so never advise a rebuild here
+        return WARN, 'Not checked: reading the index needs a working numpy.', \
+            'Fix numpy first, then run sgm-doctor again.'
     try:
         import pickle
         import numpy as np

@@ -203,32 +203,50 @@ def test_render_exit_code_follows_failures():
 
 # ------------------------------------------------------------------ the whole command, not one check
 def _run_doctor(tmp_path, numpy_stub):
-    """Run the real command with a stand-in numpy that raises on import."""
+    """Run the real command with a stand-in numpy, next to a healthy one-row index.
+
+    numpy_stub is the code of numpy/__init__.py, or None for a folder without that file, which is
+    what a half-removed package leaves behind. -S hides site-packages: a real numpy there would
+    win over such a folder.
+    """
     import os
+    import pickle
     import subprocess
+    import numpy as np
+    index = tmp_path / "index"
+    index.mkdir()
+    np.save(index / "_brain_e5.npy", np.zeros((1, 4), dtype="float32"))
+    (index / "_brain_e5_meta.pkl").write_bytes(pickle.dumps([{"path": "note.md"}]))
+    assert doctor.check_index(index)[0] == doctor.OK
     stub = tmp_path / "stub" / "numpy"
     stub.mkdir(parents=True)
-    (stub / "__init__.py").write_text(numpy_stub + "\n", encoding="utf-8")
+    if numpy_stub is not None:
+        (stub / "__init__.py").write_text(numpy_stub + "\n", encoding="utf-8")
     src = str(Path(__file__).resolve().parent.parent / "src")
     env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT") if k in os.environ}
     env.update(PYTHONPATH=os.pathsep.join([str(stub.parent), src]), SGM_BACKEND="onnx",
-               HF_HUB_CACHE=str(tmp_path / "hub"), BRAIN_INDEX_DIR=str(tmp_path / "index"))
-    return subprocess.run([sys.executable, "-m", "sqlite_graph_memory.doctor"],
+               HF_HUB_CACHE=str(tmp_path / "hub"), BRAIN_INDEX_DIR=str(index))
+    return subprocess.run([sys.executable, "-S", "-m", "sqlite_graph_memory.doctor"],
                           capture_output=True, text=True, env=env, cwd=str(tmp_path))
 
 
 @pytest.mark.parametrize("numpy_stub,said", [
     ("raise ModuleNotFoundError(\"No module named 'numpy'\", name='numpy')", "numpy is not installed"),
     ("raise ImportError('\\n\\nImporting the numpy C-extensions failed.\\nMore text')",
-     "numpy fails to import (ImportError: Importing the numpy C-extensions failed.)"),
-])
+     "broken (ImportError: Importing the numpy C-extensions failed.)"),
+    ("import numpy._core", "broken (ModuleNotFoundError: No module named 'numpy._core')"),
+    (None, "broken (AttributeError: "),
+], ids=["missing", "import_error", "missing_submodule", "half_removed"])
 def test_missing_or_broken_numpy_is_a_fail_line_not_a_traceback(tmp_path, numpy_stub, said):
     res = _run_doctor(tmp_path, numpy_stub)
     assert "Traceback" not in res.stderr, res.stderr
     assert res.returncode == 1
-    line, = [ln for ln in res.stdout.splitlines() if said in ln]
-    assert line.startswith("[FAIL] numpy")
-    assert "Models" in res.stdout and "Index" in res.stdout    # the later checks still ran
+    numpy_line, = [ln for ln in res.stdout.splitlines() if ln[7:].startswith("numpy ")]
+    assert numpy_line.startswith("[FAIL]") and said in numpy_line
+    # The index is healthy; a broken numpy must not send anyone off to rebuild it.
+    index_line, = [ln for ln in res.stdout.splitlines() if ln[7:].startswith("Index ")]
+    assert index_line.startswith("[warn]") and "Not checked" in index_line
+    assert "Rebuild" not in res.stdout
 
 
 @pytest.mark.parametrize("flag", ["-h", "--help"])
