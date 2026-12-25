@@ -7,7 +7,9 @@
 manifest_version = 2
 name = "sqlite-graph-memory"
 executor = "container"
-command = ["python", "-m", "pytest"]
+# pythonpath: the pool splits the suite across processes, and tests/test_rerank_default.py
+# imports the package without adding src/ itself. In one process another test file does it first.
+command = ["python", "-m", "pytest", "-o", "pythonpath=src"]
 default_selection = ["tests/"]
 env_inputs = [".devcontainer/Dockerfile", "pyproject.toml"]
 
