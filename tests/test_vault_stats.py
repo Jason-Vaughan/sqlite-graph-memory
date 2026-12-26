@@ -6,6 +6,7 @@ moves. No model download, no network.
 """
 import datetime
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -284,3 +285,179 @@ def test_folder_link_prefers_exact_vault_relative_path_over_suffix_match(tmp_pat
     assert sorted(edges) == [("a", "sub/c")]
 
 
+# ------------------------------------------------------------------ breaker panel regressions (2026-10-26)
+
+@pytest.mark.parametrize("fm", [
+    "type: [concept]",
+    "type: [note, concept]",
+    "type:\n  - concept",
+    "type:\n  - note\n  - concept",
+    "type:\n- concept",
+    "type: 'concept'  # evergreen",
+    "type: concept # evergreen",
+    "type: Concept",
+])
+def test_type_concept_in_any_yaml_form(tmp_path, fm):
+    _write(tmp_path, "c", fm=fm + "\nupdated: 2020-01-01")
+    m = _metric(_run(tmp_path), "stale_concepts")
+    assert m["value"] == 100.0, fm
+
+
+def test_type_block_list_does_not_swallow_the_next_key(tmp_path):
+    # `type:` empty and the next line is another key, not a list item.
+    _write(tmp_path, "c", fm="type:\nupdated: 2020-01-01")
+    assert _metric(_run(tmp_path), "stale_concepts")["verdict"] == "n/a"
+
+
+def test_frontmatter_only_note_without_final_newline(tmp_path):
+    (tmp_path / "c.md").write_text("---\ntype: concept\nupdated: 2020-01-01\n---",
+                                   encoding="utf-8")
+    assert _metric(_run(tmp_path), "stale_concepts")["value"] == 100.0
+
+
+@pytest.mark.parametrize("flag,val", [
+    ("--threshold-stale-days", "nan"),
+    ("--threshold-stale-days", "inf"),
+    ("--threshold-stale-days", "1e9"),
+    ("--threshold-stale-days", "-1"),
+    ("--threshold-orphan-warn", "nan"),
+])
+def test_bad_threshold_is_rejected_with_fail_code(tmp_path, flag, val):
+    _ring(tmp_path, 20, extra=3)
+    with pytest.raises(SystemExit) as e:
+        vault_stats.main([str(tmp_path), flag, val])
+    assert e.value.code == 2
+
+
+def test_early_today_does_not_crash(tmp_path):
+    _write(tmp_path, "c", fm="type: concept\nupdated: 0001-01-01")
+    code = vault_stats.main([str(tmp_path), "--json", "--today", "0001-01-02"])
+    assert code in (0, 1, 2)
+
+
+def test_crash_exits_fail_not_warn(tmp_path, monkeypatch, capsys):
+    _ring(tmp_path, 20, extra=3)
+    def boom(*a, **k):
+        raise RuntimeError("disk on fire")
+    monkeypatch.setattr(vault_stats, "compute", boom)
+    assert vault_stats.main([str(tmp_path)]) == 2
+    assert "disk on fire" in capsys.readouterr().err
+
+
+def test_unreadable_notes_are_counted_and_warn(tmp_path, monkeypatch):
+    _ring(tmp_path, 20, extra=3)
+    real = vault_stats.read_for_links
+    monkeypatch.setattr(vault_stats, "read_for_links",
+                        lambda p: None if Path(p).stem in ("p3", "p7") else real(p))
+    r = _run(tmp_path)
+    m = _metric(r, "unreadable")
+    assert m["value"] == 2 and m["examples"] == ["p3", "p7"]
+    assert r["exit_code"] >= 1
+
+
+def test_duplicate_names_do_not_inflate_degree(tmp_path):
+    # 30 README.md in 30 folders; 20 notes each link [[README]] once plus 3 ring links.
+    for i in range(30):
+        (tmp_path / f"d{i}").mkdir()
+        _write(tmp_path / f"d{i}", "README", ["p0"])
+    for i in range(20):
+        _write(tmp_path, f"p{i}", ["README"] + [f"p{(i + k) % 20}" for k in range(1, 4)])
+    r = _run(tmp_path)
+    # 20 pages x 4 link names + 30 READMEs x 1 = 110 links over 50 pages
+    assert _metric(r, "avg_degree")["value"] == 2.2
+    assert _metric(r, "orphan_rate")["value"] == 0.0        # every README is reached
+
+
+def test_each_note_is_read_once(tmp_path, monkeypatch):
+    _ring(tmp_path, 20, extra=3)
+    _write(tmp_path, "c", ["p0"], fm="type: concept\nupdated: 2026-10-01")
+    calls = []
+    real = vault_stats.read_for_links
+    monkeypatch.setattr(vault_stats, "read_for_links", lambda p: calls.append(p) or real(p))
+    _run(tmp_path)
+    assert len(calls) == 21 and len(set(calls)) == 21
+
+
+def test_hash_inside_quotes_is_not_a_comment(tmp_path):
+    _write(tmp_path, "c", fm='type: "concept # draft"\nupdated: 2020-01-01')
+    assert _metric(_run(tmp_path), "stale_concepts")["verdict"] == "n/a"
+
+
+def test_comma_inside_quotes_is_one_value(tmp_path):
+    _write(tmp_path, "c", fm='type: "note, concept"\nupdated: 2020-01-01')
+    assert _metric(_run(tmp_path), "stale_concepts")["verdict"] == "n/a"
+    assert vault_stats.fm_types('type: "note, concept"') == {"note, concept"}
+    assert vault_stats.fm_types("type: [note, concept]") == {"note", "concept"}
+
+def test_unreadable_notes_are_named_in_text_output(tmp_path, monkeypatch, capsys):
+    _ring(tmp_path, 20, extra=3)
+    real = vault_stats.read_for_links
+    monkeypatch.setattr(vault_stats, "read_for_links",
+                        lambda p: None if Path(p).stem == "p3" else real(p))
+    vault_stats.main([str(tmp_path)])
+    assert "e.g. p3" in capsys.readouterr().out
+
+
+# ------------------------------------------------------------------ this fork's additions
+
+def test_links_are_parsed_exactly_as_recall_parses_them(tmp_path):
+    """vault_stats has its own copy of the parser's two halves, so it must not drift from recall's."""
+    from sqlite_graph_memory import brain_ask
+    tricky = tmp_path / "tricky.md"
+    tricky.write_bytes("\ufeff---\r\nup: \"[[Home]]\"\r\n---\r\n[[ a ]] [[Sub/b.md#Part|alias]] [[c]][[c]]\r\n"
+                       "`[[inline]]` ``[[two ticks]]``\r\n```\r\n[[fenced]]\r\n```\r\n~~~\r\n[[tilde]]\r\n~~~\r\n"
+                       "[[open\r\n[[\u0437\u0430\u043c\u0435\u0442\u043a\u0430]]".encode("utf-8") + b" \xff[[after a bad byte]]")
+    vault = Path(__file__).resolve().parents[1] / "bench" / "vault"
+    for p in [tricky, *sorted(vault.glob("*.md"))]:
+        assert vault_stats.links_in_text(vault_stats.read_for_links(p)) == brain_ask._links_in(p), p
+    assert "c" in brain_ask._links_in(tricky) and "inline" not in brain_ask._links_in(tricky)
+    assert vault_stats.read_for_links(tmp_path / "gone.md") is None and brain_ask._links_in(tmp_path / "gone.md") == []
+
+
+def test_a_note_the_system_refuses_to_open_is_named_and_warns(tmp_path, capsys):
+    """The real thing, not a stub: file permissions, through the command line."""
+    _ring(tmp_path, 40, extra=3)
+    locked = tmp_path / "p3.md"
+    locked.chmod(0)
+    try:
+        if os.access(locked, os.R_OK):
+            pytest.skip("this user can read files without read permission")
+        assert vault_stats.main([str(tmp_path), "--json", "--today", "2026-10-20"]) == 1
+        report = json.loads(capsys.readouterr().out)
+    finally:
+        locked.chmod(0o644)
+    assert report["pages"] == 40 and _metric(report, "unreadable")["examples"] == ["p3"]
+    assert {m["name"] for m in report["metrics"] if m["verdict"] == "warn"} == {"unreadable"}
+
+
+def test_frontmatter_after_a_byte_order_mark_is_read(tmp_path):
+    (tmp_path / "c.md").write_text("\ufeff---\ntype: concept\nupdated: 2020-01-01\n---\n", encoding="utf-8")
+    assert _metric(_run(tmp_path), "stale_concepts")["value"] == 100.0
+
+
+@pytest.mark.parametrize("fm,types", [
+    ("", set()), ("type:", set()), ("subtype: concept", set()), ("type: []", set()),
+    ("type: C#", {"c#"}), ('type: ["concept", \'note\'] # both', {"concept", "note"}),
+    ("type:\n  - \"concept\"  # main\n  - note\ntags:\n  - other", {"concept", "note"}),
+])
+def test_fm_types_reads_only_the_type_key(fm, types):
+    assert vault_stats.fm_types(fm) == types
+
+
+def test_crash_exits_two_as_a_process(tmp_path):
+    """What cron sees. On its own Python exits 1 after a traceback, which here means a soft warning."""
+    import subprocess
+    code = ("import sys; sys.path.insert(0, %r)\n"
+            "from sqlite_graph_memory import vault_stats\n"
+            "vault_stats.iter_notes = lambda root: 1 / 0\n"
+            "sys.exit(vault_stats.main([%r]))"
+            % (str(Path(__file__).resolve().parents[1] / "src"), str(tmp_path)))
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert r.returncode == 2 and "ZeroDivisionError" in r.stderr
+
+
+def test_a_cutoff_before_year_one_means_nothing_is_stale(tmp_path):
+    """Checked on the report itself: through main() a crash and a failed vault both exit 2."""
+    _write(tmp_path, "c", fm="type: concept\nupdated: 0001-01-01")
+    report = vault_stats.compute(tmp_path, today=datetime.date(1, 1, 2))
+    assert _metric(report, "stale_concepts")["value"] == 0.0
