@@ -12,13 +12,15 @@ run with no model download and no network.
 """
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from sqlite_graph_memory import index_notes, onnx_backend  # noqa: E402
+from sqlite_graph_memory import __version__, index_notes, onnx_backend  # noqa: E402
 from sqlite_graph_memory.index_notes import build_index  # noqa: E402
 from sqlite_graph_memory.brain_ask import load_index  # noqa: E402
 
@@ -305,3 +307,243 @@ def test_npy_meta_row_mismatch_forces_full_rebuild(tmp_path):
 
     assert len(fake.seen) == 3
     assert result["chunks"] == 3
+
+
+def _index_bytes(out_dir: Path):
+    """Snapshot index files for byte-for-byte comparisons."""
+    names = ("_brain_e5.npy", "_brain_e5_meta.pkl", "_brain_e5_manifest.json")
+    return {name: (out_dir / name).read_bytes()
+            for name in names if (out_dir / name).exists()}
+
+
+def test_missing_notes_dir_exits_nonzero_and_leaves_index_untouched(tmp_path, monkeypatch, capsys):
+    """Issue #130: sgm-index ./does-not-exist must not wipe BRAIN_INDEX_DIR."""
+    notes_dir = tmp_path / "notes"
+    notes_dir.mkdir()
+    _write_notes(notes_dir)
+    out_dir = tmp_path / "index"
+    build_index(notes_dir, out_dir=out_dir, encoder=CountingFakeEncoder())
+    before = _index_bytes(out_dir)
+
+    monkeypatch.setenv("BRAIN_INDEX_DIR", str(out_dir))
+    monkeypatch.setattr(sys, "argv", ["sgm-index", str(tmp_path / "does-not-exist")])
+
+    with pytest.raises(SystemExit) as exc:
+        index_notes.main()
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert "notes directory not found" in err
+    assert _index_bytes(out_dir) == before
+
+
+def test_empty_notes_folder_does_not_overwrite_nonempty_index(tmp_path, monkeypatch, capsys):
+    """Issue #130: existing folder with no .md must keep a non-empty index and exit 1."""
+    notes_dir = tmp_path / "notes"
+    notes_dir.mkdir()
+    _write_notes(notes_dir)
+    out_dir = tmp_path / "index"
+    build_index(notes_dir, out_dir=out_dir, encoder=CountingFakeEncoder())
+    before = _index_bytes(out_dir)
+
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    monkeypatch.setenv("BRAIN_INDEX_DIR", str(out_dir))
+    monkeypatch.setattr(sys, "argv", ["sgm-index", str(empty_dir)])
+
+    with pytest.raises(SystemExit) as exc:
+        index_notes.main()
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert "no indexable" in err
+    assert "existing index kept" in err
+    assert _index_bytes(out_dir) == before
+
+    result = build_index(empty_dir, out_dir=out_dir, encoder=CountingFakeEncoder())
+    assert result["chunks"] == 0
+    assert result["kept_existing"] is True
+    assert _index_bytes(out_dir) == before
+
+
+def test_zero_chunk_first_run_then_normal_run_does_not_crash(tmp_path):
+    """Issue #130: a first empty run must not write (0, 0); the next real run succeeds."""
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    out_dir = tmp_path / "index"
+
+    result0 = build_index(empty_dir, out_dir=out_dir, encoder=CountingFakeEncoder())
+    assert result0["chunks"] == 0
+    assert result0["kept_existing"] is False
+    assert not (out_dir / "_brain_e5.npy").exists()
+
+    notes_dir = tmp_path / "notes"
+    notes_dir.mkdir()
+    _write_notes(notes_dir)
+    fake = CountingFakeEncoder()
+    result = build_index(notes_dir, out_dir=out_dir, encoder=fake)
+    assert result["chunks"] == 3
+    assert len(fake.seen) == 3
+
+
+def test_legacy_zero_by_zero_index_rebuilds_on_next_real_run(tmp_path):
+    """Issue #130: an already-written (0, 0) index must not crash the next real index."""
+    import pickle
+
+    out_dir = tmp_path / "index"
+    out_dir.mkdir()
+    np.save(out_dir / "_brain_e5.npy", np.zeros((0, 0), dtype="float32"))
+    (out_dir / "_brain_e5_meta.pkl").write_bytes(pickle.dumps([]))
+    (out_dir / "_brain_e5_manifest.json").write_text(
+        json.dumps({"settings": index_notes._settings_fingerprint(), "files": {}}),
+        encoding="utf-8",
+    )
+
+    notes_dir = tmp_path / "notes"
+    notes_dir.mkdir()
+    _write_notes(notes_dir)
+    fake = CountingFakeEncoder()
+    result = build_index(notes_dir, out_dir=out_dir, encoder=fake)
+    assert result["chunks"] == 3
+    assert len(fake.seen) == 3
+
+
+def test_readme_notes_and_skipped_count(tmp_path, monkeypatch, capsys):
+    notes = tmp_path / 'notes'
+    notes.mkdir()
+    bodies = {'project-ouzel': 'Built with [[tool-lanternfish]]',
+              'tool-lanternfish': 'written in Elixir',
+              'meeting-lighthouse': 'See [[project-ouzel]]'}
+    for name, body in bodies.items():
+        (notes / (name + '.md')).write_text(body, encoding='utf-8')
+    out = tmp_path / 'index'
+    monkeypatch.setenv('BRAIN_INDEX_DIR', str(out))
+    monkeypatch.setenv('SGM_BACKEND', 'torch')
+    monkeypatch.setattr(sys, 'argv', ['sgm-index', str(notes)])
+    monkeypatch.setattr(index_notes._ba, 'load_encoder', CountingFakeEncoder)
+
+    index_notes.main()
+    assert f'indexed 3 chunks from 3 files -> {out}' in capsys.readouterr().out
+    _, meta = load_index(out / '_brain_e5.npy', out / '_brain_e5_meta.pkl')
+    assert {row['title']: row['snippet'] for row in meta} == bodies
+
+    (notes / 'empty.md').write_text('---\ndate: 2026-01-01\n---\n  \n', encoding='utf-8')
+    for _ in range(2):
+        index_notes.main()
+        assert '1 note skipped' in capsys.readouterr().out
+
+
+def test_only_empty_note_reports_skip(tmp_path, monkeypatch, capsys):
+    (tmp_path / 'empty.md').write_text('  \n', encoding='utf-8')
+    monkeypatch.setenv('BRAIN_INDEX_DIR', str(tmp_path / 'index'))
+    monkeypatch.setattr(sys, 'argv', ['sgm-index', str(tmp_path)])
+    with pytest.raises(SystemExit) as exc:
+        index_notes.main()
+    assert exc.value.code == 1
+    assert '1 note skipped' in capsys.readouterr().err
+
+
+def test_retries_short_note_cached_without_rows(tmp_path, monkeypatch):
+    notes = tmp_path / 'notes'
+    notes.mkdir()
+    (notes / 'long.md').write_text(BODY_A, encoding='utf-8')
+    (notes / 'short.md').write_text('written in Elixir', encoding='utf-8')
+    out = tmp_path / 'index'
+    with monkeypatch.context() as legacy:
+        legacy.setattr(index_notes, 'chunks_of', lambda text: [text] if len(text) >= 40 else [])
+        build_index(notes, out, encoder=CountingFakeEncoder())
+    fake = CountingFakeEncoder()
+    result = build_index(notes, out, encoder=fake)
+    assert result['files'] == 2
+    assert fake.seen == ['passage: written in Elixir']
+
+
+def test_short_windows_preserve_content_without_duplicate_padding():
+    assert list(index_notes.chunks_of(' ' * 1001 + 'hello' + ' ' * 300)) == ['hello']
+    long_body = 'x' * 1000
+    assert list(index_notes.chunks_of(long_body + ' ' * 210 + 'tail')) == [long_body]
+
+
+def test_unreadable_note_is_counted_and_retried(tmp_path, monkeypatch):
+    notes = tmp_path / 'notes'
+    notes.mkdir()
+    (notes / 'short.md').write_text('written in Elixir', encoding='utf-8')
+    (notes / 'long.md').write_text(BODY_A, encoding='utf-8')
+    out = tmp_path / 'index'
+    file_hash = index_notes._file_hash
+
+    def deny_one(path):
+        if path.name == 'short.md':
+            raise PermissionError(path)
+        return file_hash(path)
+
+    with monkeypatch.context() as denied:
+        denied.setattr(index_notes, '_file_hash', deny_one)
+        result = build_index(notes, out, encoder=CountingFakeEncoder())
+        assert result['files'] == result['skipped'] == 1
+    fake = CountingFakeEncoder()
+    assert build_index(notes, out, encoder=fake)['skipped'] == 0
+    assert fake.seen == ['passage: written in Elixir']
+
+
+def test_an_indexed_note_that_turns_unreadable_keeps_its_rows(tmp_path, monkeypatch):
+    """A sync client or a lock can make a note unreadable for one run. Its old rows must stay
+    searchable, and the edit it was hiding must be picked up once it can be read again."""
+    notes = tmp_path / 'notes'
+    notes.mkdir()
+    _write_notes(notes)
+    out = tmp_path / 'index'
+    build_index(notes, out, encoder=CountingFakeEncoder())
+    (notes / 'b.md').write_text(BODY_B_EDITED, encoding='utf-8')
+    file_hash = index_notes._file_hash
+
+    def deny_b(path):
+        if path.name == 'b.md':
+            raise PermissionError(path)
+        return file_hash(path)
+
+    with monkeypatch.context() as denied:
+        denied.setattr(index_notes, '_file_hash', deny_b)
+        fake = CountingFakeEncoder()
+        result = build_index(notes, out, encoder=fake)
+    assert (result['chunks'], result['skipped'], fake.seen) == (3, 0, [])
+    _, meta = load_index(out / '_brain_e5.npy', out / '_brain_e5_meta.pkl')
+    assert {m['title']: m['snippet'] for m in meta}['b'] == BODY_B
+
+    fake = CountingFakeEncoder()
+    build_index(notes, out, encoder=fake)
+    assert fake.seen == ['passage: ' + BODY_B_EDITED]
+
+
+def test_a_broken_link_does_not_stop_the_run(tmp_path, monkeypatch):
+    """Path.stat() raises on a note that vanished after the folder was listed, or on a dangling
+    symlink. One such path used to end the whole run in a traceback."""
+    notes = tmp_path / 'notes'
+    notes.mkdir()
+    _write_notes(notes)
+    found = index_notes.iter_notes(notes)
+    monkeypatch.setattr(index_notes, 'iter_notes', lambda root: found + [notes / 'gone.md'])
+    result = build_index(notes, tmp_path / 'index', encoder=CountingFakeEncoder())
+    assert (result['files'], result['skipped']) == (3, 1)
+
+
+@pytest.mark.parametrize('flag,expected', [('--version', 'sgm-index ' + __version__),
+                                           ('--help', '--full')])
+def test_help_and_version_exit_without_indexing(tmp_path, monkeypatch, capsys, flag, expected):
+    """Even with a notes folder on the line, they print and stop before any work."""
+    monkeypatch.setattr(index_notes, 'build_index', lambda *a, **k: pytest.fail('indexing started'))
+    monkeypatch.setattr(sys, 'argv', ['sgm-index', flag, str(tmp_path)])
+    with pytest.raises(SystemExit) as exc:
+        index_notes.main()
+    assert exc.value.code == 0
+    assert expected in capsys.readouterr().out
+
+
+def test_version_works_when_run_as_a_loose_script(tmp_path):
+    """`python index_notes.py`, as AGENTS.md shows it, finds its neighbours without the package.
+    The None entry makes `import sqlite_graph_memory` fail even where the package is installed."""
+    code = ("import runpy, sys; sys.modules['sqlite_graph_memory'] = None; script = sys.argv[1]; "
+            "sys.path.insert(0, sys.argv[2]); sys.argv = [script, '--version']; "
+            "runpy.run_path(script, run_name='__main__')")
+    script = Path(index_notes.__file__).resolve()
+    r = subprocess.run([sys.executable, '-c', code, str(script), str(script.parent)],
+                       capture_output=True, text=True, cwd=str(tmp_path))
+    assert (r.returncode, r.stdout.strip()) == (0, 'sgm-index ' + __version__), r.stderr

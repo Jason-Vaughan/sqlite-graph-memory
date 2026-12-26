@@ -32,12 +32,15 @@ CHUNK_CHARS = 1200
 CHUNK_OVERLAP = 200
 SNIPPET_CHARS = 600
 
-FM_RX = re.compile(r'^---\r?\n(.*?)\r?\n---\r?\n', re.S)
+# The closing fence may be the last line of the file: a note that is all frontmatter
+# and has no final newline is still a note with frontmatter.
+FM_RX = re.compile(r'^---\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)', re.S)
 
 try:
-    from sqlite_graph_memory import brain_ask as _ba
+    from sqlite_graph_memory import __version__, brain_ask as _ba
 except ImportError:                           # run as a loose script next to brain_ask.py
     import brain_ask as _ba
+    from __init__ import __version__
 
 _EMBEDDINGS_HINT = _ba._EMBEDDINGS_HINT
 
@@ -57,14 +60,24 @@ def _require_sentence_transformers():
     return sentence_transformers
 
 
-def chunks_of(text):
-    step = CHUNK_CHARS - CHUNK_OVERLAP
-    for start in range(0, max(len(text), 1), step):
+def _windows(text, step):
+    for start in range(0, len(text), step):
         c = text[start:start + CHUNK_CHARS].strip()
-        if len(c) >= 40:
+        if c:
             yield c
         if start + CHUNK_CHARS >= len(text):
             break
+
+
+def chunks_of(text):
+    found = False
+    for chunk in _windows(text, CHUNK_CHARS - CHUNK_OVERLAP):
+        if len(chunk) >= 40:
+            found = True
+            yield chunk
+    if not found:
+        # Keep sparse text once, without duplicating fragments across overlaps.
+        yield from _windows(text.strip(), CHUNK_CHARS)
 
 
 def fm_date(fm):
@@ -164,7 +177,8 @@ def build_index(notes_dir, out_dir=None, encoder=None, full=False):
     missing/corrupt manifest/index or a changed chunking setting.
     ``encoder``, when given, is called as ``encoder.encode(texts)`` or
     ``encoder(texts)`` — inject a fake in tests so no model ever loads.
-    Returns {'chunks': int, 'files': int, 'new_texts': int}.
+    Returns row, indexed file, newly embedded text and skipped note counts,
+    plus whether an existing index was preserved after an empty run.
     """
     notes_dir = Path(notes_dir)
     out_dir = Path(out_dir) if out_dir is not None else Path('index')
@@ -192,8 +206,11 @@ def build_index(notes_dir, out_dir=None, encoder=None, full=False):
                     raise ValueError('manifest file record is not a dict')
                 old_meta = pickle.loads(meta_path.read_bytes())
                 old_emb = np.load(emb_path)
+                # A prior empty write left shape (0, 0); treat it as missing so the
+                # next real run rebuilds instead of crashing on vstack (issue #130).
                 if (not isinstance(old_meta, list) or old_emb.ndim != 2
-                        or old_emb.shape[0] != len(old_meta)):
+                        or old_emb.shape[0] != len(old_meta)
+                        or old_emb.shape[0] == 0):
                     raise ValueError('index/meta row count mismatch')
         except Exception:
             do_full = True
@@ -201,24 +218,33 @@ def build_index(notes_dir, out_dir=None, encoder=None, full=False):
     current_files = {}
     for p in notes:
         key = str(p)
-        st = p.stat()
         prev = old_files.get(key) if not do_full else None
-        if (isinstance(prev, dict)
-                and prev.get('size') == st.st_size
-                and prev.get('mtime') == st.st_mtime
-                and isinstance(prev.get('hash'), str)
-                and prev.get('hash')):
-            file_hash = prev['hash']
-        else:
-            file_hash = _file_hash(p)
+        try:
+            st = p.stat()
+            if (isinstance(prev, dict)
+                    and prev.get('size') == st.st_size
+                    and prev.get('mtime') == st.st_mtime
+                    and isinstance(prev.get('hash'), str)
+                    and prev.get('hash')):
+                file_hash = prev['hash']
+            else:
+                file_hash = _file_hash(p)
+        except OSError:
+            # A transient read error must not drop a note that is already indexed:
+            # keep its previous record so its rows survive until the next run.
+            if isinstance(prev, dict) and isinstance(prev.get('hash'), str):
+                current_files[key] = prev
+            continue
         current_files[key] = {'size': st.st_size, 'mtime': st.st_mtime, 'hash': file_hash}
 
     if do_full:
         old_meta, old_emb, old_files = [], None, {}
         changed_or_new = set(current_files)
     else:
-        unchanged = {path for path, info in current_files.items()
-                     if old_files.get(path, {}).get('hash') == info['hash']}
+        # Older manifests also cached short notes for which they wrote no rows.
+        indexed_paths = {m['path'] for m in old_meta}
+        unchanged = {path for path in indexed_paths & current_files.keys()
+                     if old_files.get(path, {}).get('hash') == current_files[path]['hash']}
         changed_or_new = set(current_files) - unchanged
         kept_mask = [m['path'] in unchanged for m in old_meta]
         old_meta = [m for m, keep in zip(old_meta, kept_mask) if keep]
@@ -241,7 +267,14 @@ def build_index(notes_dir, out_dir=None, encoder=None, full=False):
     elif old_emb is not None:
         emb = old_emb.astype('float32')
     else:
-        emb = np.zeros((0, 0), dtype='float32')
+        emb = None
+
+    # Zero chunks: never replace a good index with empty files, and never write a
+    # (0, 0) array that later crashes incremental re-index / recall (issue #130).
+    if not meta:
+        kept = _existing_index_nonempty(emb_path, meta_path)
+        return {'chunks': 0, 'files': 0, 'new_texts': 0, 'skipped': len(notes),
+                'kept_existing': kept}
 
     np.save(emb_path, emb)
     meta_path.write_bytes(pickle.dumps(meta))
@@ -249,23 +282,49 @@ def build_index(notes_dir, out_dir=None, encoder=None, full=False):
                              encoding='utf-8')
 
     files = len({m['path'] for m in meta})
-    return {'chunks': len(meta), 'files': files, 'new_texts': len(new_texts)}
+    return {'chunks': len(meta), 'files': files, 'new_texts': len(new_texts),
+            'skipped': len(notes) - files, 'kept_existing': False}
+
+
+def _existing_index_nonempty(emb_path, meta_path):
+    """True when the on-disk index already has at least one row."""
+    try:
+        if not emb_path.exists() or not meta_path.exists():
+            return False
+        meta = pickle.loads(meta_path.read_bytes())
+        emb = np.load(emb_path)
+        return (isinstance(meta, list) and len(meta) > 0
+                and getattr(emb, 'ndim', 0) == 2 and emb.shape[0] > 0)
+    except Exception:
+        return False
 
 
 def main():
-    ap = argparse.ArgumentParser(add_help=False)
+    ap = argparse.ArgumentParser(prog='sgm-index', description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('notes_dir', nargs='?')
     ap.add_argument('--full', action='store_true',
                     help='force a complete rebuild, ignoring the manifest')
+    ap.add_argument('--version', action='version', version=f'%(prog)s {__version__}')
     args = ap.parse_args()
     if not args.notes_dir:
         print(__doc__); return
     notes_dir = Path(args.notes_dir)
+    # Refuse before touching BRAIN_INDEX_DIR: a typo must not wipe a good index.
+    if not notes_dir.is_dir():
+        print('notes directory not found: %s' % notes_dir, file=sys.stderr)
+        raise SystemExit(1)
     out_dir = Path(os.getenv('BRAIN_INDEX_DIR', 'index'))
 
     result = build_index(notes_dir, out_dir=out_dir, full=args.full)
+    skipped = result.get('skipped', 0)
+    skip_summary = (' (%d %s skipped: empty or unreadable)' %
+                    (skipped, 'note' if skipped == 1 else 'notes')) if skipped else ''
     if result['chunks'] == 0:
-        print('no indexable .md notes found under', notes_dir); return
+        kept = '; existing index kept' if result.get('kept_existing') else ''
+        print('no indexable .md notes found under %s%s%s' % (notes_dir, skip_summary, kept),
+              file=sys.stderr)
+        raise SystemExit(1)
     if _ba.backend() == 'onnx':
         # Have the recall models on disk before an MCP client asks: a download inside the
         # first recall can run into the client's tool timeout. An unchanged index loads no
@@ -275,7 +334,8 @@ def main():
             _ba._onnx().prefetch(rerank=_ba.rerank_enabled(argv=[]))
         except Exception as exc:              # offline: the first recall fetches what is missing
             print('models not prefetched (%s); the first recall will fetch what is missing' % type(exc).__name__)
-    print('indexed %d chunks from %d files -> %s' % (result['chunks'], result['files'], out_dir))
+    print('indexed %d chunks from %d files%s -> %s' %
+          (result['chunks'], result['files'], skip_summary, out_dir))
 
 
 if __name__ == '__main__':
