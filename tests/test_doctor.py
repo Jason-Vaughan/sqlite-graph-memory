@@ -303,7 +303,74 @@ def test_values_copied_from_brain_ask_have_not_drifted(monkeypatch, tmp_path):
     assert doctor.FEEDBACK == brain_ask.FEEDBACK_URL
     monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
     monkeypatch.delenv("SENTENCE_TRANSFORMERS_HOME", raising=False)
-    with_brain_ask = doctor.check_models()
+    values = [None, "", "0", "1", " 1 ", "true"]
+
+    def answers():
+        out = []
+        for value in values:
+            if value is None:
+                monkeypatch.delenv("SGM_RERANK", raising=False)
+            else:
+                monkeypatch.setenv("SGM_RERANK", value)
+            out.append(doctor.check_models())
+        return out
+    with_brain_ask = answers()
     monkeypatch.setitem(sys.modules, "sqlite_graph_memory.brain_ask", None)
     monkeypatch.delattr("sqlite_graph_memory.brain_ask")
-    assert doctor.check_models() == with_brain_ask
+    assert answers() == with_brain_ask
+
+
+E5_FOLDER = "models--intfloat--multilingual-e5-base"
+RERANKER_FOLDER = "models--cross-encoder--mmarco-mMiniLMv2-L12-H384-v1"
+
+
+def _models(tmp_path, monkeypatch, rerank, folders):
+    """check_models() on a cache that holds only `folders`, with SGM_RERANK set to `rerank`."""
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
+    monkeypatch.delenv("SENTENCE_TRANSFORMERS_HOME", raising=False)
+    if rerank is None:
+        monkeypatch.delenv("SGM_RERANK", raising=False)
+    else:
+        monkeypatch.setenv("SGM_RERANK", rerank)
+    for folder in folders:
+        (tmp_path / folder).mkdir()
+    return doctor.check_models()
+
+
+@pytest.mark.parametrize("rerank", [None, "0"])
+def test_missing_reranker_is_optional_while_the_rerank_is_off(tmp_path, monkeypatch, rerank):
+    """Fork issue #23: nothing downloads the reranker by default, so its absence is no warning."""
+    status, what, fix = _models(tmp_path, monkeypatch, rerank, [E5_FOLDER])
+    assert (status, fix) == (doctor.OK, "")
+    assert "Not downloaded" not in what
+    assert "optional" in what and "--rerank" in what and "SGM_RERANK=1" in what
+    assert "about 0.5 GB" in what
+
+
+def test_empty_cache_names_only_the_embedding_model_while_the_rerank_is_off(tmp_path, monkeypatch):
+    status, what, fix = _models(tmp_path, monkeypatch, None, [])
+    assert status == doctor.WARN
+    assert "Not downloaded yet: intfloat/multilingual-e5-base." in what
+    assert "mmarco" not in what and "optional" in what
+    assert "first index or recall" in fix and "1.1 GB" in fix
+
+
+def test_cached_reranker_is_not_offered_as_a_download(tmp_path, monkeypatch):
+    status, what, _ = _models(tmp_path, monkeypatch, None, [E5_FOLDER, RERANKER_FOLDER])
+    assert status == doctor.OK
+    assert "optional" in what and "downloads" not in what
+
+
+@pytest.mark.parametrize("folders,named,size", [
+    ([], ["multilingual-e5-base", "mmarco"], "1.6 GB"), ([E5_FOLDER], ["mmarco"], "0.5 GB"),
+    ([RERANKER_FOLDER], ["multilingual-e5-base"], "1.1 GB")])
+def test_missing_models_still_warn_while_the_rerank_is_on(tmp_path, monkeypatch, folders, named, size):
+    status, what, fix = _models(tmp_path, monkeypatch, "1", folders)
+    assert status == doctor.WARN and "optional" not in what
+    assert [n for n in ("multilingual-e5-base", "mmarco") if n in what] == named
+    assert size in fix
+
+
+def test_both_models_cached_is_ok_while_the_rerank_is_on(tmp_path, monkeypatch):
+    status, what, fix = _models(tmp_path, monkeypatch, "1", [E5_FOLDER, RERANKER_FOLDER])
+    assert (status, fix) == (doctor.OK, "") and "Both models" in what

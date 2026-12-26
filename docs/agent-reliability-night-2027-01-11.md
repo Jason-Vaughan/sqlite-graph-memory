@@ -293,7 +293,7 @@ turns 9 of the 21 tests red.
 | column | meaning |
 |---|---|
 | `gate_rate` | share of queries where the entity gate fired (query shape only) |
-| `hop_applied_rate` | share of queries where `expand_1hop` actually admitted at least one new candidate |
+| `hop_applied_rate` | share of queries where `expand_1hop` admitted at least one new candidate or lifted one already in the pool (lifts are not counted under `--rerank`, which ignores them) |
 | `rank_churn` | share of queries whose top-12 differs at all from the 0-hop baseline's |
 
 ---

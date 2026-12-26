@@ -46,6 +46,21 @@ python bench/run.py --system sqlite-graph-memory-vector
 
 **[Leaderboard →](LEADERBOARD.md)** · **[Add your system in about an hour →](CONTRIBUTING.md)**
 
+### Closing what your adapter opened
+
+An adapter needs `info()`, `setup()` and `ask()`. It may also define `teardown()` (or `close()`;
+if both exist, only `teardown()` is called). `run.py` calls it once, before it deletes the
+temporary `work_dir`:
+
+- **When you need it:** your system keeps something open there that is not a plain `sqlite3`
+  connection, such as a vector store, a client or a server process. On Windows an open file blocks
+  the delete, and that error can hide the real one.
+- **When you do not:** without either method, `run.py` closes the `sqlite3` connections stored
+  directly on the adapter (`self.con = ...`). It does not look inside lists or other objects.
+- **After an error:** it also runs when `setup()` or `ask()` raised, so it must cope with a
+  half-finished `setup()`. If the hook then fails as well, that is printed to stderr and the
+  original error is the one you see. A hook that fails after a good run fails the run.
+
 ## Metrics
 
 | metric | over | means |
