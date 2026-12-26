@@ -374,3 +374,80 @@ def test_missing_models_still_warn_while_the_rerank_is_on(tmp_path, monkeypatch,
 def test_both_models_cached_is_ok_while_the_rerank_is_on(tmp_path, monkeypatch):
     status, what, fix = _models(tmp_path, monkeypatch, "1", [E5_FOLDER, RERANKER_FOLDER])
     assert (status, fix) == (doctor.OK, "") and "Both models" in what
+
+
+# ------------------------------------------------------------------ SGM_MODEL_CACHE (light backend only)
+@pytest.fixture(autouse=True)
+def _no_model_cache_of_your_own(monkeypatch):
+    """Whoever runs these tests may have it set."""
+    monkeypatch.delenv("SGM_MODEL_CACHE", raising=False)
+
+
+def _two_caches(tmp_path, monkeypatch, backend, in_own=(), in_hf=()):
+    """SGM_MODEL_CACHE and the Hugging Face cache side by side, each holding the given folders."""
+    own, hf = tmp_path / "own", tmp_path / "hf"
+    for root, folders in ((own, in_own), (hf, in_hf)):
+        root.mkdir()
+        for folder in folders:
+            (root / folder).mkdir()
+    monkeypatch.setenv("SGM_BACKEND", backend)
+    monkeypatch.setenv("SGM_MODEL_CACHE", str(own))
+    monkeypatch.setenv("HF_HUB_CACHE", str(hf))
+    monkeypatch.delenv("SENTENCE_TRANSFORMERS_HOME", raising=False)
+    monkeypatch.delenv("SGM_RERANK", raising=False)
+
+
+def test_models_in_sgm_model_cache_are_found(tmp_path, monkeypatch):
+    _two_caches(tmp_path, monkeypatch, "onnx", in_own=[E5_FOLDER])
+    status, what, fix = doctor.check_models()
+    assert (status, fix) == (doctor.OK, "") and "Not downloaded" not in what
+    monkeypatch.setenv("SGM_RERANK", "1")
+    status, what, _ = doctor.check_models()
+    assert status == doctor.WARN and "mmarco" in what and "multilingual-e5-base" not in what
+    (tmp_path / "own" / RERANKER_FOLDER).mkdir()
+    assert doctor.check_models()[0] == doctor.OK
+
+
+def test_sgm_model_cache_replaces_the_hugging_face_cache(tmp_path, monkeypatch):
+    """The light backend looks nowhere else, so a copy in the usual cache will be downloaded again."""
+    _two_caches(tmp_path, monkeypatch, "onnx", in_hf=[E5_FOLDER, RERANKER_FOLDER])
+    status, what, _ = doctor.check_models()
+    assert status == doctor.WARN and "Not downloaded yet: intfloat/multilingual-e5-base." in what
+    monkeypatch.setenv("SGM_MODEL_CACHE", "")          # empty means unset, as in onnx_backend
+    assert doctor.check_models()[0] == doctor.OK
+
+
+def test_a_tilde_in_sgm_model_cache_is_the_home_folder(tmp_path, monkeypatch):
+    """An MCP config sets the variable without a shell, so nothing has expanded the `~` yet."""
+    _two_caches(tmp_path, monkeypatch, "onnx", in_own=[E5_FOLDER])
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("SGM_MODEL_CACHE", "~/own")
+    assert doctor.check_models()[0] == doctor.OK
+
+
+def test_the_torch_backend_ignores_sgm_model_cache(tmp_path, monkeypatch):
+    _two_caches(tmp_path, monkeypatch, "torch", in_own=[E5_FOLDER])
+    assert doctor.check_models()[0] == doctor.WARN
+    (tmp_path / "hf" / E5_FOLDER).mkdir()
+    assert doctor.check_models()[0] == doctor.OK
+
+
+@pytest.mark.parametrize("backend,expected", [("", "ok"), ("onnx", "ok"), ("torch", "warn")])
+def test_sgm_model_cache_counts_when_brain_ask_cannot_be_imported(tmp_path, monkeypatch, backend, expected):
+    _two_caches(tmp_path, monkeypatch, backend, in_own=[E5_FOLDER])
+    monkeypatch.setitem(sys.modules, "sqlite_graph_memory.brain_ask", None)
+    monkeypatch.delattr("sqlite_graph_memory.brain_ask", raising=False)
+    assert doctor.check_models()[0] == expected
+
+
+def test_doctor_looks_where_the_light_backend_downloads(tmp_path, monkeypatch):
+    """Both sides read SGM_MODEL_CACHE themselves; this fails if one of them changes."""
+    import types
+    from sqlite_graph_memory import onnx_backend
+    asked = []
+    monkeypatch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace(
+        hf_hub_download=lambda repo, f, cache_dir=None: asked.append(cache_dir)))
+    _two_caches(tmp_path, monkeypatch, "onnx")
+    onnx_backend.prefetch()
+    assert {Path(c) for c in asked} == set(doctor._model_cache_dirs(True)) == {tmp_path / "own"}

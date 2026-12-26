@@ -1,7 +1,7 @@
 """sgm-doctor: check this machine in plain words, one command, nothing downloaded.
 
 Passport
-  in:   environment (BRAIN_INDEX_DIR, HF_HOME), the installed packages
+  in:   environment (BRAIN_INDEX_DIR, HF_HOME, SGM_MODEL_CACHE), the installed packages
   out:  one line per check, ok / warn / fail, then a verdict; exit 1 if anything failed
   who:  a person who just ran `pip install sqlite-graph-memory` and got an error
   rail: stdlib only. torch is imported inside a try block, because importing it is the check.
@@ -106,6 +106,14 @@ def _hf_cache_dirs():
     return [r for r in roots if r]
 
 
+def _model_cache_dirs(is_onnx):
+    """Where the models are looked for. SGM_MODEL_CACHE replaces the Hugging Face cache for the
+    light backend, as in onnx_backend._fetch(); the torch backend never reads it. A leading `~` is
+    the home folder, as huggingface_hub reads it."""
+    own = os.getenv('SGM_MODEL_CACHE')
+    return [Path(own).expanduser()] if own and is_onnx else _hf_cache_dirs()
+
+
 def check_models():
     """Look for the model folders in the local cache. Never downloads anything.
 
@@ -115,13 +123,17 @@ def check_models():
         from sqlite_graph_memory import brain_ask
         e5, reranker = brain_ask.E5_MODEL, brain_ask.RERANK_MODEL
         rerank = brain_ask.rerank_enabled(argv=[])
+        is_onnx = (brain_ask.backend() == 'onnx')
     except Exception:    # brain_ask needs numpy: keep these copies in step with it
         e5, reranker = 'intfloat/multilingual-e5-base', 'cross-encoder/mmarco-mMiniLMv2-L12-H384-v1'
         rerank = os.getenv('SGM_RERANK', '').strip() == '1'
+        # Only matters when SGM_MODEL_CACHE is set, and only the light backend has that setting.
+        is_onnx = os.getenv('SGM_BACKEND', '').strip().lower() != 'torch'
+    dirs = _model_cache_dirs(is_onnx)
 
     def cached(name):
         folder = 'models--' + name.replace('/', '--')
-        return any((d / folder).exists() for d in _hf_cache_dirs())
+        return any((d / folder).exists() for d in dirs)
 
     missing = [name for name in ((e5, reranker) if rerank else (e5,)) if not cached(name)]
     note = '' if rerank else ' The reranker is optional and off (--rerank or SGM_RERANK=1 turns it on%s).' % (
