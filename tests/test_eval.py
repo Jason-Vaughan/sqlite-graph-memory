@@ -975,6 +975,52 @@ def test_an_old_gold_eval_table_gains_the_column_and_keeps_its_rows(tmp_path, mo
     assert all(r[3:12] == ('body', 'graph', 60, 1.0, 1.0, 1.0, 'e5', 'none', 100) for r in rows[1:])
 
 
+def test_two_runs_cannot_both_upgrade_an_old_gold_eval_table(tmp_path, monkeypatch):
+    """BEGIN IMMEDIATE in write_sqlite(). Without it a second run can add the column after the first
+    has seen it missing; the first then dies on "duplicate column name" and its row is lost.
+
+    No threads and no sleeps: the second run is started from inside the first, at exactly that
+    point, and gives up at once if the file is locked."""
+    db = tmp_path / 'history.db'
+    monkeypatch.setenv('TURNSTATE_DB', str(db))
+    con = sqlite3.connect(str(db))
+    con.execute("""CREATE TABLE gold_eval(
+            ts TEXT, gold_file TEXT, scores_file TEXT, cls TEXT, mode TEXT, n INTEGER,
+            recall12 REAL, mrr REAL, ndcg12 REAL, embedder TEXT, reranker TEXT,
+            index_chunks INTEGER, node TEXT)""")
+    con.close()
+
+    def write(name):
+        summary = {('body', 'graph'): {'n': 60, 'recall': 1.0, 'mrr': 1.0, 'ndcg': 1.0}}
+        cfg = {'embedder': 'e5', 'reranker': 'none', 'index_chunks': 100, 'parent_weight': 0.5}
+        return run_eval.write_sqlite(summary, cfg, 'gold.jsonl', name)
+
+    connect, during = sqlite3.connect, {}
+
+    class FirstRun(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if sql.startswith('ALTER TABLE'):          # it has looked, and found no column
+                monkeypatch.setattr(sqlite3, 'connect', lambda path, **kw: connect(path, timeout=0))
+                probe = connect(str(db), timeout=0)
+                try:
+                    probe.execute('BEGIN IMMEDIATE')
+                    probe.rollback()
+                    during['can write'] = True
+                except sqlite3.OperationalError:
+                    during['can write'] = False
+                finally:
+                    probe.close()
+                during['second run'] = write('second')
+            return super().execute(sql, *args)
+
+    monkeypatch.setattr(sqlite3, 'connect', lambda path, **kw: connect(path, factory=FirstRun, **kw))
+    assert write('first') == str(db), 'the first run lost its row'
+    assert during == {'can write': False, 'second run': None}
+    assert write('second') == str(db)                  # the lock is gone, so now it gets in
+    assert _gold_eval(db, 'SELECT scores_file, parent_weight FROM gold_eval ORDER BY rowid') == [
+        ('first', 0.5), ('second', 0.5)]
+
+
 def test_run_ablation_records_the_parent_weight_in_both_files(live, gold_file, tmp_path, monkeypatch):
     for env, weight in (('0', '0.0'), ('', '0.5')):
         monkeypatch.setenv('BRAIN_PARENT_WEIGHT', env)
