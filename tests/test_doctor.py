@@ -451,3 +451,19 @@ def test_doctor_looks_where_the_light_backend_downloads(tmp_path, monkeypatch):
     _two_caches(tmp_path, monkeypatch, "onnx")
     onnx_backend.prefetch()
     assert {Path(c) for c in asked} == set(doctor._model_cache_dirs(True)) == {tmp_path / "own"}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows guesses a folder for any user name")
+def test_an_unknown_home_folder_in_sgm_model_cache_is_a_fail_line(tmp_path, monkeypatch, capsys):
+    """It used to end the whole report in a traceback: "Could not determine home directory"."""
+    _two_caches(tmp_path, monkeypatch, "onnx", in_hf=[E5_FOLDER])
+    monkeypatch.setenv("SGM_MODEL_CACHE", "~sgm-no-such-user/models")
+    monkeypatch.setattr(sys, "argv", ["sgm-doctor"])
+    assert doctor.main() == 1
+    out = capsys.readouterr().out
+    line, fix = out[out.index("[FAIL] Models"):].splitlines()[:2]
+    assert "SGM_MODEL_CACHE=~sgm-no-such-user/models" in line and "full path" in fix
+    assert "Index " in out                                   # the checks after it still ran
+
+    monkeypatch.setenv("SGM_BACKEND", "torch")               # torch never reads the variable
+    assert doctor.check_models()[0] == doctor.OK

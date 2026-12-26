@@ -21,6 +21,7 @@ Output: float32 numpy arrays shaped like the sentence-transformers calls they re
 Called by: brain_ask.load_encoder / load_reranker when the backend resolves to "onnx".
 """
 import os
+from pathlib import Path
 
 import numpy as np
 
@@ -46,6 +47,13 @@ def _fetch(repo, files):
     """Download (or reuse from cache) the named files of one model repo -> local paths."""
     from huggingface_hub import hf_hub_download
     cache = os.getenv('SGM_MODEL_CACHE') or None
+    if cache:
+        # Expanded here because huggingface_hub 0.x takes `~` for a folder of that name, and
+        # would put the models in ./~/ under whatever directory the process started in.
+        try:
+            cache = str(Path(cache).expanduser())
+        except RuntimeError as exc:
+            raise RuntimeError('SGM_MODEL_CACHE=%s names a home folder that does not exist' % cache) from exc
     return [hf_hub_download(repo, f, cache_dir=cache) for f in files]
 
 

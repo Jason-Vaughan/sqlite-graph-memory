@@ -40,8 +40,8 @@ from collections import defaultdict
 from pathlib import Path
 
 from sqlite_graph_memory import __version__
-from sqlite_graph_memory.brain_ask import FENCED_CODE_RX, INLINE_CODE_RX, WIKILINK_RX, _normalize_target
-from sqlite_graph_memory.index_notes import iter_notes
+from sqlite_graph_memory.brain_ask import _normalize_target, links_in_text, read_for_links
+from sqlite_graph_memory.index_notes import FM_RX, iter_notes
 
 DEFAULTS = {
     'orphan_warn': 5.0, 'orphan_fail': 15.0,
@@ -52,27 +52,10 @@ DEFAULTS = {
 }
 RANK = {'ok': 0, 'warn': 1, 'fail': 2, 'n/a': 0}
 
-# Upstream's index_notes.FM_RX, which also accepts a note that ends at the closing `---`.
-FM_RX = re.compile(r'^---\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)', re.S)
 # `type:` value on its own line, then any `  - item` lines under it (YAML block list).
 TYPE_RX = re.compile(r"""(?m)^type:[ \t]*([^\n]*)((?:\n[ \t]*-[ \t][^\n]*)*)""")
 UPDATED_RX = re.compile(r"""(?m)^updated:\s*["']?(\d{4}-\d{2}-\d{2})""")
 DATE_RX = re.compile(r"""(?m)^date:\s*["']?(\d{4}-\d{2}-\d{2})""")
-
-
-def read_for_links(path):
-    """Note text exactly as the graph hop reads it, or None if unreadable."""
-    try: return Path(path).read_text(encoding='utf-8', errors='ignore')
-    except Exception: return None
-
-
-def links_in_text(t):
-    """Outgoing wikilink TARGETS in note text: the two halves of `brain_ask._links_in`, split so
-    that each note is read once. Upstream keeps both functions in brain_ask; once they are there,
-    import them instead. tests/test_vault_stats.py fails if the two parsers drift apart."""
-    t = FENCED_CODE_RX.sub('', t)
-    t = INLINE_CODE_RX.sub('', t)
-    return [m.strip() for m in WIKILINK_RX.findall(t)]
 
 
 class EmptyVault(Exception):

@@ -109,9 +109,14 @@ def _hf_cache_dirs():
 def _model_cache_dirs(is_onnx):
     """Where the models are looked for. SGM_MODEL_CACHE replaces the Hugging Face cache for the
     light backend, as in onnx_backend._fetch(); the torch backend never reads it. A leading `~` is
-    the home folder, as huggingface_hub reads it."""
+    the home folder there too, and one that names no such folder is a ValueError here."""
     own = os.getenv('SGM_MODEL_CACHE')
-    return [Path(own).expanduser()] if own and is_onnx else _hf_cache_dirs()
+    if not (own and is_onnx):
+        return _hf_cache_dirs()
+    try:
+        return [Path(own).expanduser()]
+    except RuntimeError as exc:
+        raise ValueError('SGM_MODEL_CACHE=%s names a home folder that does not exist.' % own) from exc
 
 
 def check_models():
@@ -129,7 +134,10 @@ def check_models():
         rerank = os.getenv('SGM_RERANK', '').strip() == '1'
         # Only matters when SGM_MODEL_CACHE is set, and only the light backend has that setting.
         is_onnx = os.getenv('SGM_BACKEND', '').strip().lower() != 'torch'
-    dirs = _model_cache_dirs(is_onnx)
+    try:
+        dirs = _model_cache_dirs(is_onnx)
+    except ValueError as exc:
+        return FAIL, str(exc), 'Set SGM_MODEL_CACHE to a full path, or unset it to use the Hugging Face cache.'
 
     def cached(name):
         folder = 'models--' + name.replace('/', '--')
