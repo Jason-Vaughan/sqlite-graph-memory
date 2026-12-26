@@ -15,8 +15,10 @@ these tests never touched the metric at all.
 
 No model download, no network: everything here is file work and arithmetic.
 """
+import csv
 import json
 import pickle
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -892,3 +894,109 @@ def test_hop_applied_counts_a_neighbour_the_hop_lifted_inside_the_pool(live, mon
     assert hop_applied_rate(_FakeReranker()) == {'0-hop': 0.0, 'pool60': 0.0, 'pool12': 1.0}
     monkeypatch.setenv('BRAIN_PARENT_WEIGHT', '0')
     assert hop_applied_rate() == {'0-hop': 0.0, 'pool60': 0.0, 'pool12': 1.0}
+
+
+def test_run_eval_stays_quiet_when_the_hop_only_admitted_neighbours(live, monkeypatch, capsys):
+    """The other half of the dead-graph check: at weight 0 nothing is lifted, but a pool smaller
+    than the vault lets the hop admit notes. That graph works, so the warning must stay quiet."""
+    real = ba.retrieve_candidates
+    monkeypatch.setattr(ba, 'retrieve_candidates', lambda sims, meta: real(sims, meta, topk=12))
+    monkeypatch.setenv('BRAIN_PARENT_WEIGHT', '0')
+    rows, _ = run_eval.score_gold(live.questions, progress=False)
+    assert {r['cand_graph_lifted'] for r in rows} == {0}
+    assert all(r['cand_graph_added'] >= 1 for r in rows)
+    assert 'the graph added no neighbours' not in capsys.readouterr().err
+
+
+# ------------------------------------------------------------------ saved runs name their parent weight (issue #22)
+def _run_main(module, monkeypatch, *argv):
+    """main() of an eval script, in process, so the `live` fixture's index and encoder apply."""
+    with monkeypatch.context() as m:
+        m.setattr(sys, 'argv', [module.__name__, *map(str, argv)])
+        assert module.main() == 0
+
+
+@pytest.fixture
+def gold_file(live, tmp_path):
+    p = tmp_path / 'gold.jsonl'
+    p.write_text('\n'.join(json.dumps({**q, 'lang': 'en'}) for q in live.questions) + '\n', encoding='utf-8')
+    return p
+
+
+def _gold_eval(db, sql):
+    con = sqlite3.connect(str(db))
+    try:
+        return con.execute(sql).fetchall()
+    finally:
+        con.close()
+
+
+def test_run_eval_records_the_parent_weight_everywhere_it_saves(live, gold_file, tmp_path, monkeypatch, capsys):
+    """One run at 0 and one at the default, as the docs suggest: the printed header, the
+    per-question file and the history table must each say which was which."""
+    db = tmp_path / 'history.db'
+    monkeypatch.setenv('TURNSTATE_DB', str(db))
+    monkeypatch.delenv('EVAL_MUTANT', raising=False)          # a mutant run writes nothing
+    for env, weight in (('0', 0.0), ('', 0.5)):
+        monkeypatch.setenv('BRAIN_PARENT_WEIGHT', env)
+        out = tmp_path / ('scores-%s.jsonl' % weight)
+        _run_main(run_eval, monkeypatch, '--gold', gold_file, '--out', out, '--sqlite')
+        assert 'parent_weight=%s' % weight in capsys.readouterr().out
+        saved = [json.loads(line) for line in out.read_text(encoding='utf-8').splitlines()]
+        assert {r['parent_weight'] for r in saved} == {weight}
+    recall = dict(_gold_eval(db, "SELECT parent_weight, recall12 FROM gold_eval "
+                                 "WHERE cls = 'bridge' AND mode = 'graph'"))
+    assert recall == {0.0: 0.0, 0.5: 1.0}
+
+
+def test_an_old_gold_eval_table_gains_the_column_and_keeps_its_rows(tmp_path, monkeypatch):
+    """The table as v0.3.7 created it. Its rows ran at a weight nobody wrote down, so they must
+    read NULL, never the default. A second write must find the column already there."""
+    db = tmp_path / 'history.db'
+    monkeypatch.setenv('TURNSTATE_DB', str(db))
+    old = ('2026-11-05T10:00:00', 'gold.jsonl', 'scores.jsonl', 'body', 'graph', 60,
+           0.9, 0.8, 0.815, 'e5', 'none', 100, 'host')
+    con = sqlite3.connect(str(db))
+    con.execute("""CREATE TABLE gold_eval(
+            ts TEXT, gold_file TEXT, scores_file TEXT, cls TEXT, mode TEXT, n INTEGER,
+            recall12 REAL, mrr REAL, ndcg12 REAL, embedder TEXT, reranker TEXT,
+            index_chunks INTEGER, node TEXT)""")
+    con.execute('INSERT INTO gold_eval VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)', old)
+    con.commit(); con.close()
+
+    summary = {('body', 'graph'): {'n': 60, 'recall': 1.0, 'mrr': 1.0, 'ndcg': 1.0}}
+    for weight in (0.0, 0.5):
+        cfg = {'embedder': 'e5', 'reranker': 'none', 'index_chunks': 100, 'parent_weight': weight}
+        assert run_eval.write_sqlite(summary, cfg, 'gold.jsonl', 'scores.jsonl') == str(db)
+
+    rows = _gold_eval(db, 'SELECT * FROM gold_eval ORDER BY rowid')
+    assert rows[0] == old + (None,)
+    assert [r[-1] for r in rows[1:]] == [0.0, 0.5]
+    assert all(r[3:12] == ('body', 'graph', 60, 1.0, 1.0, 1.0, 'e5', 'none', 100) for r in rows[1:])
+
+
+def test_run_ablation_records_the_parent_weight_in_both_files(live, gold_file, tmp_path, monkeypatch):
+    for env, weight in (('0', '0.0'), ('', '0.5')):
+        monkeypatch.setenv('BRAIN_PARENT_WEIGHT', env)
+        prefix = tmp_path / ('ablation-' + weight)
+        _run_main(run_ablation, monkeypatch, '--gold', gold_file, '--out', prefix,
+                  '--grid', 'hops=0,name=0-hop;hops=1,name=1-hop')
+        with open(str(prefix) + '.csv', newline='', encoding='utf-8') as f:
+            rows = list(csv.DictReader(f))
+        assert {r['cell'] for r in rows} == {'0-hop', '1-hop'}
+        assert {r['parent_weight'] for r in rows} == {weight}
+        head, rule, *body = Path(str(prefix) + '.md').read_text(encoding='utf-8').splitlines()
+        assert head.endswith('| parent_weight |') and head.count('|') == rule.count('|')
+        assert len(body) == len(rows) and all(line.endswith('| %s |' % weight) for line in body)
+
+
+def test_an_unrecorded_parent_weight_is_blank_not_zero(tmp_path):
+    """Rows from an older score_grid carry no weight. 0.0 is a real setting, so it cannot stand
+    in for "unknown" the way it does for the rates."""
+    rows = [{'cell': '0-hop', 'cls': 'theme', 'recall': 1.0, 'mrr': 1.0, 'ndcg': 1.0}]
+    summary = summarize_grid(rows, [{'name': '0-hop', 'hops': 0}], ['theme'])
+    assert {r['parent_weight'] for r in summary} == {None}
+    assert all(line.endswith('|  |') for line in format_markdown(summary).splitlines()[2:])
+    write_csv(summary, tmp_path / 'a.csv')
+    with open(tmp_path / 'a.csv', newline='', encoding='utf-8') as f:
+        assert {r['parent_weight'] for r in csv.DictReader(f)} == {''}
