@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from sqlite_graph_memory import __version__, brain_ask, doctor  # noqa: E402
+from sqlite_graph_memory import __version__, brain_ask, doctor, index_notes  # noqa: E402
 
 
 def run_cli(monkeypatch, module, prog, *args):
@@ -32,6 +32,7 @@ def cli_files(monkeypatch, tmp_path):
 @pytest.fixture
 def forbid_cli_work(monkeypatch):
     unexpected = Mock(side_effect=AssertionError("informational or invalid CLI call did work"))
+    monkeypatch.setattr(index_notes, "build_index", unexpected)
     monkeypatch.setattr(brain_ask, "EMB", Mock(exists=unexpected))
     monkeypatch.setattr(brain_ask, "load_encoder", unexpected)
     monkeypatch.setattr(brain_ask, "load_reranker", unexpected)
@@ -40,7 +41,7 @@ def forbid_cli_work(monkeypatch):
 
 @pytest.mark.parametrize("flag", ["--help", "-h"])
 @pytest.mark.parametrize("module,prog", [
-    (brain_ask, "sgm-ask"), (doctor, "sgm-doctor"),
+    (index_notes, "sgm-index"), (brain_ask, "sgm-ask"), (doctor, "sgm-doctor"),
 ])
 def test_help(monkeypatch, capsys, cli_files, forbid_cli_work, module, prog, flag):
     index, answer = cli_files
@@ -58,6 +59,24 @@ def test_help(monkeypatch, capsys, cli_files, forbid_cli_work, module, prog, fla
     assert list(index.iterdir()) == [marker]
     assert marker.read_bytes() == b"existing index"
     assert answer.read_text(encoding="utf-8") == "previous answer"
+
+
+def test_index_version(monkeypatch, capsys, cli_files, forbid_cli_work):
+    index, answer = cli_files
+    assert run_cli(monkeypatch, index_notes, "sgm-index", "--version", "missing") == 0
+    assert capsys.readouterr() == (f"sgm-index {__version__}\n", "")
+    assert not index.exists()
+    assert not answer.exists()
+
+
+def test_index_refuses_an_unknown_option(monkeypatch, capsys, tmp_path, cli_files, forbid_cli_work):
+    """The notes folder exists, so only the option can stop the run."""
+    index, _ = cli_files
+    assert run_cli(monkeypatch, index_notes, "sgm-index", "--grahp", str(tmp_path)) == 2
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "usage: sgm-index" in err and "--grahp" in err
+    assert not index.exists()
 
 
 def test_ask_version(monkeypatch, capsys, cli_files, forbid_cli_work):

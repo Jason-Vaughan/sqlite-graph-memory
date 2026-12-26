@@ -14,6 +14,7 @@ SGM_LIVE_MODELS=1. Reference logits were measured with sentence-transformers 6.1
 """
 import builtins
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -137,6 +138,34 @@ def test_model_cache_is_not_temp(monkeypatch, tmp_path):
     monkeypatch.delenv("SGM_MODEL_CACHE")
     onnx_backend._fetch("r", ["a"])
     assert seen == [str(tmp_path), None]
+
+
+@pytest.fixture
+def cache_asked_for(monkeypatch):
+    """Every cache_dir _fetch() hands over. A stand-in module, so this runs without [lite]."""
+    seen = []
+    monkeypatch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace(
+        hf_hub_download=lambda repo, f, cache_dir=None: seen.append(cache_dir) or f))
+    return seen
+
+
+def test_a_tilde_in_the_model_cache_is_expanded_before_the_download(monkeypatch, tmp_path, cache_asked_for):
+    """huggingface_hub 0.20 and 0.36 look in a folder literally named `~`; 2.8 expands it. An MCP
+    config sets the variable without a shell, so nothing else has expanded it."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("SGM_MODEL_CACHE", "~/models")
+    onnx_backend._fetch("r", ["a"])
+    assert cache_asked_for == [str(tmp_path / "models")]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows guesses a folder for any user name")
+def test_an_unknown_home_folder_stops_before_the_download(monkeypatch, cache_asked_for):
+    """Otherwise an old huggingface_hub puts 1.1 GB in a new folder called `~nosuchuser`."""
+    monkeypatch.setenv("SGM_MODEL_CACHE", "~sgm-no-such-user/models")
+    with pytest.raises(RuntimeError, match="SGM_MODEL_CACHE=~sgm-no-such-user/models"):
+        onnx_backend._fetch("r", ["a"])
+    assert cache_asked_for == []
 
 
 REF_PAIRS = [
