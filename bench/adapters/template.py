@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
-"""Adapter template — copy this file to bench/adapters/<your_system>.py and fill in two methods.
+"""Adapter template — copy this file to bench/adapters/<your_system>.py and fill in two methods
+(a third, teardown(), is optional).
 
 The harness (bench/run.py) does everything else: loads the questions, times each call,
 scores the outputs, writes bench/results/<name>.json.
@@ -40,6 +41,17 @@ class Adapter:
                'answer': str or None,
                'citations': [{'note': note id, 'quote': exact text from that note}]}"""
         raise NotImplementedError('query your memory system here')
+
+    # Optional. Uncomment it if your system holds something open under work_dir: a vector store,
+    # a client, a server process. run.py calls it once, before it deletes work_dir, also when
+    # setup() or ask() raised, so it must cope with a half-finished setup(). On Windows an open
+    # file blocks that delete. The name close() works too; if both exist, only teardown() is called.
+    # With neither, run.py closes the sqlite3 connections stored directly on the adapter
+    # (self.con = ...) and nothing else.
+    #
+    # def teardown(self):
+    #     if getattr(self, 'store', None) is not None:
+    #         self.store.close()
 
 
 def make(**kwargs):
