@@ -127,7 +127,7 @@ def run_recall(query: str, mode: str = "associative") -> tuple[str, bool]:
         cmd.append("--ask")
     else:  # associative (default)
         cmd.extend(["--graph", "--ask"])
-    cmd.append(query)
+    cmd.extend(["--", query])   # a query may start with dashes; it must never be read as an option
 
     with tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as tf:
         temp_ans_file = Path(tf.name)

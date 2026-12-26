@@ -116,6 +116,61 @@ def test_run_recall_success_with_scoped_answer_file(tmp_path, monkeypatch):
     assert is_err is False
 
 
+# The real brain_ask.main() behind run_recall's own command line, over a one-note index and a
+# stand-in encoder: both ends of the hand-over are the shipped code, and no model loads.
+RECALL_CHILD = """
+from pathlib import Path
+import numpy as np
+from sqlite_graph_memory import brain_ask as ba
+
+class Encoder:
+    def encode(self, texts, **kwargs):
+        return np.ones((len(texts), 1), dtype='float32')
+
+note = {'path': 'note.md', 'title': 'Note', 'snippet': 'Synthetic note', 'date': ''}
+ba.EMB = Path(__file__)
+ba.AB_DB = Path(__file__).with_name('turnstate.db')
+ba.pick_device = lambda: 'cpu'
+ba.load_index = lambda: (np.ones((1, 1), dtype='float32'), [note])
+ba.load_encoder = lambda dev=None: Encoder()
+ba.main()
+"""
+
+
+@pytest.fixture
+def recall_child(tmp_path, monkeypatch):
+    child = tmp_path / "recall_child.py"
+    child.write_text(RECALL_CHILD, encoding="utf-8")
+    monkeypatch.setattr(mcp_server, "_brain_ask_cmd", lambda: [sys.executable, str(child)])
+    for name in ("SGM_PPR", "SGM_RERANK", "BRAIN_TOPK_RETRIEVE", "BRAIN_PARENT_WEIGHT", "BRAIN_AB_JSON"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("SGM_NO_STAR_PROMPT", "1")
+
+
+@pytest.mark.parametrize("query", ["--pool what does it do", "--help", "-h", "--version", "--graph",
+                                   "--pool=3", "--"])
+def test_a_query_that_looks_like_an_option_is_still_searched(recall_child, query):
+    """An agent asks about a flag. sgm-ask rejects unknown options and answers --help itself, so
+    without the "--" these came back as an error or as "no matching notes found"."""
+    text, is_err = mcp_server.run_recall(query)
+    assert not is_err, text
+    assert text.splitlines()[0] == "QUERY: " + query
+    assert "Synthetic note" in text
+
+
+@pytest.mark.parametrize("mode,first_line,marker", [
+    ("associative", "QUERY: --help", "scope=all /graph"),
+    ("direct", "QUERY: --help", "scope=all;"),
+    ("ab", "A/B RECALL: --help", "ASSOCIATIVE memory"),
+])
+def test_each_recall_mode_keeps_its_own_options(recall_child, mode, first_line, marker):
+    """The "--" goes after the mode's flags: they still apply, and only the query is literal."""
+    text, is_err = mcp_server.run_recall("--help", mode=mode)
+    assert not is_err, text
+    assert text.splitlines()[0] == first_line
+    assert marker in text
+
+
 def test_run_recall_exit_code_error(tmp_path, monkeypatch):
     """Verify non-zero exit codes from brain_ask.py are captured and returned safely."""
     stub = tmp_path / "stub_fail.py"

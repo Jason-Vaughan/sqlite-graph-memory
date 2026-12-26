@@ -110,11 +110,27 @@ def test_links_in_content_cases(tmp_path, content, expected):
     note_file = tmp_path / "note.md"
     note_file.write_text(content, encoding="utf-8")
     assert _links_in(note_file) == expected
+    from sqlite_graph_memory.brain_ask import links_in_text
+    assert links_in_text(content) == expected
 
 
 def test_links_in_nonexistent_file(tmp_path):
     missing_file = tmp_path / "does_not_exist.md"
     assert _links_in(missing_file) == []
+
+
+def test_read_for_links_tells_an_empty_note_from_an_unreadable_one(tmp_path):
+    """_links_in() returns [] for both, so a caller that must report unreadable notes needs
+    None. Bytes that are not UTF-8 are dropped, and the links around them still count."""
+    from sqlite_graph_memory.brain_ask import read_for_links
+    note = tmp_path / "note.md"
+    note.write_bytes(b"")
+    assert read_for_links(note) == ""
+    assert read_for_links(tmp_path / "does_not_exist.md") is None
+    assert read_for_links(tmp_path) is None                 # a folder named like a note
+    note.write_bytes(b"caf\xe9 [[real]]")
+    assert read_for_links(note) == "caf [[real]]"
+    assert _links_in(note) == ["real"]
 
 
 @pytest.mark.parametrize(
