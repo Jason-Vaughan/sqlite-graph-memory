@@ -106,6 +106,10 @@ On an Intel Mac, use Python 3.12 with `pip install`. On a newer Python it can qu
 that are new or changed since the last run (tracked by a manifest next to the index);
 pass `--full` to force a complete rebuild.
 
+A folder with nothing to index never replaces an existing index. If you delete every note,
+`sgm-index` exits 1, keeps the old index, and recall keeps answering from it. To clear it,
+delete the index folder (`BRAIN_INDEX_DIR`, by default `./index`).
+
 To get exactly the output below, use the
 202-note synthetic vault from this repo (it is not inside the pip package):
 
@@ -331,7 +335,15 @@ cannot get onto the board.
 Four numbers about the link graph itself, no model and no index needed. It reads the notes with
 the same filter and the same `[[wikilink]]` parser as recall, so it measures the graph `--graph`
 actually walks. Thresholds follow [second-brain-os metrics](https://github.com/undefined-ui/second-brain-os/blob/main/docs/05-graphs/metrics.md);
-each is a `--threshold-*` flag. Exit code 0 ok, 1 warn, 2 fail, so it can sit in cron.
+each is a `--threshold-*` flag.
+
+It can sit in cron, because the exit code is the verdict:
+
+| exit code | meaning |
+|---:|---|
+| 0 | every number is ok |
+| 1 | at least one warn. Notes that cannot be read are counted, named and warn too |
+| 2 | at least one fail, no notes found, a bad flag, or a crash |
 
 ```text
 $ sgm-stats bench/vault --today 2026-10-20
