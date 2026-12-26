@@ -12,8 +12,10 @@ No model download, no network: `iter_notes` and `read_note` are pure file work.
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from sqlite_graph_memory.index_notes import iter_notes, read_note  # noqa: E402
+from sqlite_graph_memory.index_notes import FM_RX, _chunk_note, iter_notes, read_note  # noqa: E402
 
 
 def _vault(tmp_path: Path) -> Path:
@@ -69,3 +71,31 @@ def test_bom_does_not_break_frontmatter(tmp_path):
 def test_unreadable_file_is_skipped_not_fatal(tmp_path):
     (tmp_path / "weird.md").write_bytes(b"\xff\xfe\x00binary junk")
     assert read_note(tmp_path / "weird.md") is not None
+
+
+@pytest.mark.parametrize("raw", [
+    b"---\ndate: 2026-08-01\nstatus: superseded by the newer plan\n---",
+    b"---\r\ndate: 2026-08-01\r\nstatus: superseded by the newer plan\r\n---",
+    b"---\ndate: 2026-08-01\nstatus: superseded by the newer plan\n---  \n",
+], ids=["no-final-newline", "crlf-no-final-newline", "spaces-after-fence"])
+def test_a_note_that_is_all_frontmatter_is_not_indexed_as_text(tmp_path, raw):
+    """The closing fence may end the file. Unmatched, the YAML itself was embedded as the body
+    and came back in answers."""
+    f = tmp_path / "stub.md"
+    f.write_bytes(raw)
+    assert _chunk_note(f) == ([], [])
+    assert "date: 2026-08-01" in FM_RX.match(read_note(f)).group(1)
+
+
+def test_a_longer_rule_is_not_a_closing_fence():
+    """`----` or `--- text` inside the block is content, so the search goes on to the real fence."""
+    m = FM_RX.match("---\na: 1\n----\n--- text\nb: 2\n---\nbody")
+    assert m.group(1) == "a: 1\n----\n--- text\nb: 2"
+
+
+def test_a_short_note_is_indexed_whole(tmp_path):
+    f = tmp_path / "tool-lanternfish.md"
+    f.write_text("---\ndate: 2026-08-01\n---\nwritten in Elixir\n", encoding="utf-8")
+    meta, texts = _chunk_note(f)
+    assert texts == ["passage: written in Elixir"]
+    assert (meta[0]["snippet"], meta[0]["date"]) == ("written in Elixir", "2026-08-01")
