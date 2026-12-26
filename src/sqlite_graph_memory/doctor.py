@@ -107,21 +107,32 @@ def _hf_cache_dirs():
 
 
 def check_models():
-    """Look for the two model folders in the local cache. Never downloads anything."""
+    """Look for the model folders in the local cache. Never downloads anything.
+
+    The reranker counts as missing only when SGM_RERANK=1 asks for it: with the rerank off
+    (the default) neither indexing nor recall downloads it."""
     try:
         from sqlite_graph_memory import brain_ask
-        models = (brain_ask.E5_MODEL, brain_ask.RERANK_MODEL)
-    except Exception:
-        models = ('intfloat/multilingual-e5-base', 'cross-encoder/mmarco-mMiniLMv2-L12-H384-v1')
-    missing = []
-    for name in models:
+        e5, reranker = brain_ask.E5_MODEL, brain_ask.RERANK_MODEL
+        rerank = brain_ask.rerank_enabled(argv=[])
+    except Exception:    # brain_ask needs numpy: keep these copies in step with it
+        e5, reranker = 'intfloat/multilingual-e5-base', 'cross-encoder/mmarco-mMiniLMv2-L12-H384-v1'
+        rerank = os.getenv('SGM_RERANK', '').strip() == '1'
+
+    def cached(name):
         folder = 'models--' + name.replace('/', '--')
-        if not any((d / folder).exists() for d in _hf_cache_dirs()):
-            missing.append(name)
+        return any((d / folder).exists() for d in _hf_cache_dirs())
+
+    missing = [name for name in ((e5, reranker) if rerank else (e5,)) if not cached(name)]
+    note = '' if rerank else ' The reranker is optional and off (--rerank or SGM_RERANK=1 turns it on%s).' % (
+        '' if cached(reranker) else ' and downloads it, about 0.5 GB')
     if missing:
-        return (WARN, 'Not downloaded yet: %s.' % ', '.join(missing),
-                'They download on the first index or recall (about 1 GB, needs internet once).')
-    return OK, 'Both models are already in the local cache.', ''
+        size = {(e5,): '1.1', (reranker,): '0.5'}.get(tuple(missing), '1.6')
+        return (WARN, 'Not downloaded yet: %s.%s' % (', '.join(missing), note),
+                'Downloads on the first index or recall (about %s GB, needs internet once).' % size)
+    if rerank:
+        return OK, 'Both models are already in the local cache.', ''
+    return OK, 'The embedding model is already in the local cache.' + note, ''
 
 
 def check_index(index_dir=None):
