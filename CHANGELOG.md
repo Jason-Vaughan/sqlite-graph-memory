@@ -6,9 +6,13 @@ recorded after the fact rather than backdated to look contemporaneous.
 
 ## Unreleased
 
+**Fresh `[lite]` installs work again.** `tokenizers` 1.0 (2026-12-15) removed calls the light backend needs, so every new `[lite]` install failed with an `AttributeError`. The extra now asks for `tokenizers>=0.15,<1`, as upstream 0.3.12 does; if you already have 1.x, run `pip install "tokenizers<1"`. A new CI job installs `[lite]` the way pip resolves it and fails if the `tokenizers` check breaks or is skipped. `CITATION.cff` now lists Vardhman Gupta and Jason Vaughan, matching the package authors. Thanks @Jason-Vaughan (fork PR #25, issue #20).
+
+**Eval: saved results say which `BRAIN_PARENT_WEIGHT` they used.** `eval/run_eval.py` records `parent_weight` in the printed header, the per-question file and the `gold_eval` table; `eval/run_ablation.py` adds it as the last column of its CSV and Markdown. Scores do not change. An existing `gold_eval` table gets the column on the next `--sqlite` run, and its old rows stay `NULL`, meaning "not recorded". After that, an older checkout can no longer append to that table: it prints `gold_eval not written` and leaves the table as it is. Thanks @Jason-Vaughan (fork PR #27, issue #22).
+
 **`sgm-doctor` survives a broken install and reads the index.** A missing or broken NumPy is now a `[FAIL]` line instead of a traceback, and it no longer makes a healthy index look damaged. A missing dependency of `sentence-transformers` is a failure, not "not installed". Empty, truncated or mismatched index files fail instead of reading as ok, the model cache is found through `HF_HUB_CACHE`, `HF_HOME` or `XDG_CACHE_HOME`, and `--help` prints usage. Most of it is ported from upstream 0.3.12 (upstream #110 by Kaap10, #134 by Beehtrix, #141 by muhammadfahrulazwar); the NumPy handling goes further than upstream. Thanks @Jason-Vaughan (fork PR #21).
 
-**`sgm-doctor`: no warning about a reranker you did not ask for.** With the rerank off, which is the default, a missing reranker is reported as optional and the check stays `[ok]`. With `SGM_RERANK=1` it still warns. Thanks @Jason-Vaughan (fork issue #23).
+**`sgm-doctor`: no warning about a reranker you did not ask for.** With the rerank off, which is the default, a missing reranker is reported as optional and the check stays `[ok]`. With `SGM_RERANK=1` it still warns. Thanks @Jason-Vaughan (fork PR #26, issue #23).
 
 **`[lite]`: `sgm-index` downloads the reranker (about 0.5 GB) only with `SGM_RERANK=1`.** Until now it always fetched the model, although recall has not loaded it by default since v0.3.7. A new test fails when the installed `tokenizers` no longer has the calls we use. Ported from upstream 0.3.12. Thanks @Jason-Vaughan (fork PR #19).
 

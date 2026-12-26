@@ -21,6 +21,10 @@ Fill in two methods:
   - `citations` are `{"note": id, "quote": text}`, and the quote has to be copied word for
     word from that note.
 
+If your system keeps something open in `work_dir` (a vector store, a client, a server process), add
+an optional `teardown()` or `close()` method. `run.py` calls it before it deletes the folder; see
+[Closing what your adapter opened](README.md#closing-what-your-adapter-opened).
+
 Rename the key in `SYSTEMS` to the name you want on the board (lowercase, `a-z0-9._-`).
 Do not name the file after your package (`adapters/fidelis.py` hides the real `fidelis`
 from its own imports); `run.py` refuses such a file and says so. `fidelis_memory.py` is fine.
