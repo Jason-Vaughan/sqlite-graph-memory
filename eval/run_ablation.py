@@ -27,6 +27,9 @@ Per cell/class, the summary also reports:
                       0-hop baseline's, for the same query. A single-note gold pins
                       rank #1 regardless of what fills ranks 2..12, so delta_ndcg can
                       read 0.0 while the hop still reordered the rest of the page.
+    parent_weight     the run's BRAIN_PARENT_WEIGHT, the same in every row, so a run at 0
+                      and a run at 0.5 can be told apart later. It has no effect on hops=0
+                      cells or under --rerank.
 
 The dense embedding and its similarity scores are computed ONCE per query (the model
 load and the encode() call are the expensive parts) and reused across every cell: a
@@ -157,24 +160,28 @@ def load_gold(path):
 
 def score_grid(gold, grid, emb, meta, enc, ce, by_base=None):
     """Score every grid cell against gold.
-    -> [{cell, cls, recall, mrr, ndcg, gated, hop_applied, rank_changed}, ...].
+    -> [{cell, cls, recall, mrr, ndcg, gated, hop_applied, rank_changed, parent_weight}, ...].
 
     `gated` is whether this cell's entity_gate suppressed the hop for this query,
     independent of `hops` (it reflects what the gate alone would have done).
     `hop_applied` is whether expand_1hop actually admitted >=1 new candidate, or lifted
     one already in the pool, for this (query, cell) — the thing a metric delta can't
     show when the gold note was already in `base` (issue #93: gate-on and gate-off
-    score identically because admission, not suppression, is what moved).
+    score identically because admission, not suppression, is what moved). With a
+    cross-encoder (`ce`, i.e. --rerank) only an admission counts: it never reads the
+    lifted scores, so a lift cannot move anything.
     `rank_changed` is whether this cell's top-12 ranking differs at all from the
     0-hop baseline cell's, for this same query — a single-note gold pins rank #1
     regardless of what fills ranks 2..12, so recall/mrr/ndcg can read unchanged
     (delta_ndcg == 0.0) while the hop still reordered everything below it.
+    `parent_weight` is the BRAIN_PARENT_WEIGHT in force, the same for every row.
 
     One dense pass (query_sims + the max-topk retrieve) per query; only the rerank,
     which depends on each cell's own candidate set, runs once per (query, cell).
     """
     by_base = by_base or ba.index_by_basename(meta)
     stem_of = lambda i: Path(meta[i]['path']).stem.lower()
+    weight = ba.parent_weight()         # read once, so the weight recorded is the weight used
     max_topk = max(c['topk'] for c in grid)
     baseline_name = next((c['name'] for c in grid if c['hops'] == 0), grid[0]['name'])
 
@@ -192,7 +199,7 @@ def score_grid(gold, grid, emb, meta, enc, ce, by_base=None):
                 # Gated cells still follow superseded_by (issue #93), matching brain_ask.main().
                 added = ba.expand_1hop(sims, meta, base, by_base, ghops=cell['ghops'],
                                        gmax=cell['gmax'], only_superseded=gated)
-                scores = ba.blend_parent_scores(sims, added.parents)
+                scores = ba.blend_parent_scores(sims, added.parents, weight=weight)
                 # The cross-encoder never reads `scores`: under --rerank a lift moves nothing.
                 lifted = ba.lifted_by_hop(added.parents, sims, scores) if ce is None else set()
                 hop_applied = bool(added) or bool(lifted)
@@ -206,17 +213,19 @@ def score_grid(gold, grid, emb, meta, enc, ce, by_base=None):
                          'mrr': mrr_at(ranked, g['gold']),
                          'ndcg': ndcg_at(ranked, g['gold']),
                          'gated': gated, 'hop_applied': hop_applied,
-                         'rank_changed': base_ranked is not None and ranked != base_ranked})
+                         'rank_changed': base_ranked is not None and ranked != base_ranked,
+                         'parent_weight': weight})
     return rows
 
 
 def summarize_grid(rows, grid, classes):
     """-> ordered rows of {cell, class, n, recall, mrr, ndcg, delta_ndcg, gate_rate,
-    hop_applied_rate, rank_churn}, one per (cell, class) plus (cell, 'overall');
+    hop_applied_rate, rank_churn, parent_weight}, one per (cell, class) plus (cell, 'overall');
     delta_ndcg is vs the 0-hop baseline cell (the grid's first hops=0 cell, else its
     first cell) for the same class. gate_rate/hop_applied_rate/rank_churn default to
     0.0 for rows lacking those keys (older score_grid output, or hand-built rows in a
-    caller's own tests)."""
+    caller's own tests); parent_weight defaults to None (not recorded), since 0.0 is a real
+    setting."""
     baseline = next((c['name'] for c in grid if c['hops'] == 0), grid[0]['name'])
     by_cell_cls = {}
     for r in rows:
@@ -228,7 +237,8 @@ def summarize_grid(rows, grid, classes):
                 'mrr': sum(r['mrr'] for r in rs) / n, 'ndcg': sum(r['ndcg'] for r in rs) / n,
                 'gate_rate': sum(r.get('gated', False) for r in rs) / n,
                 'hop_applied_rate': sum(r.get('hop_applied', False) for r in rs) / n,
-                'rank_churn': sum(r.get('rank_changed', False) for r in rs) / n}
+                'rank_churn': sum(r.get('rank_changed', False) for r in rs) / n,
+                'parent_weight': rs[0].get('parent_weight')}
 
     out = []
     for cell in grid:
@@ -246,13 +256,14 @@ def summarize_grid(rows, grid, classes):
 
 
 def format_markdown(summary):
-    lines = ['| cell | class | n | Recall@12 | MRR | nDCG@12 | delta_nDCG@12 | gate_rate | hop_applied_rate | rank_churn |',
-             '|---|---|---|---|---|---|---|---|---|---|']
+    lines = ['| cell | class | n | Recall@12 | MRR | nDCG@12 | delta_nDCG@12 | gate_rate | hop_applied_rate | rank_churn | parent_weight |',
+             '|---|---|---|---|---|---|---|---|---|---|---|']
     for r in summary:
         d = '' if r['delta_ndcg'] is None else '%+.3f' % r['delta_ndcg']
-        lines.append('| %s | %s | %d | %.3f | %.3f | %.3f | %s | %.3f | %.3f | %.3f |'
+        lines.append('| %s | %s | %d | %.3f | %.3f | %.3f | %s | %.3f | %.3f | %.3f | %s |'
                      % (r['cell'], r['class'], r['n'], r['recall'], r['mrr'], r['ndcg'], d,
-                        r['gate_rate'], r['hop_applied_rate'], r['rank_churn']))
+                        r['gate_rate'], r['hop_applied_rate'], r['rank_churn'],
+                        '' if r['parent_weight'] is None else r['parent_weight']))
     return '\n'.join(lines)
 
 
@@ -260,12 +271,13 @@ def write_csv(summary, path):
     with open(path, 'w', newline='', encoding='utf-8') as f:
         w = csv.writer(f)
         w.writerow(['cell', 'class', 'n', 'Recall@12', 'MRR', 'nDCG@12', 'delta_nDCG@12',
-                    'gate_rate', 'hop_applied_rate', 'rank_churn'])
+                    'gate_rate', 'hop_applied_rate', 'rank_churn', 'parent_weight'])
         for r in summary:
             w.writerow([r['cell'], r['class'], r['n'], round(r['recall'], 4), round(r['mrr'], 4),
                        round(r['ndcg'], 4), '' if r['delta_ndcg'] is None else round(r['delta_ndcg'], 4),
                        round(r['gate_rate'], 4), round(r['hop_applied_rate'], 4),
-                       round(r['rank_churn'], 4)])
+                       round(r['rank_churn'], 4),
+                       '' if r['parent_weight'] is None else r['parent_weight']])
 
 
 def low_n_warnings(summary, small_n=SMALL_N):

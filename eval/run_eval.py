@@ -139,6 +139,7 @@ def score_gold(gold, progress=True, ppr=False):
     enc = ba.load_encoder(dev)
     ce = ba.load_reranker(dev) if ba.rerank_enabled() else None
     by_base = ba.index_by_basename(meta)
+    weight = ba.parent_weight()         # read once, so the weight recorded is the weight used
     stem_of = lambda i: Path(meta[i]['path']).stem.lower()
 
     rows, t0, ppr_ran = [], time.time(), False
@@ -148,7 +149,7 @@ def score_gold(gold, progress=True, ppr=False):
         base = ba.retrieve_candidates(sims, meta)
         added = ba.expand_1hop(sims, meta, base, by_base)
         # As in brain_ask.main(): `scores` ranks the graph pool, raw `sims` the vector pool.
-        scores = ba.blend_parent_scores(sims, added.parents)
+        scores = ba.blend_parent_scores(sims, added.parents, weight=weight)
         # The cross-encoder never reads `scores`, so under --rerank a lift moves nothing.
         lifted = ba.lifted_by_hop(added.parents, sims, scores) if ce is None else set()
         lists = {'vector': ba.rerank_candidates(ce, g['query'], base, meta, sims=sims)}
@@ -169,13 +170,13 @@ def score_gold(gold, progress=True, ppr=False):
                          'recall': recall_at(ranked, g['gold']),
                          'mrr': mrr_at(ranked, g['gold']),
                          'ndcg': ndcg_at(ranked, g['gold'])}
-        rows.append({**g, 'entity_gate': ba.looks_like_entity(g['query']),
+        rows.append({**g, 'entity_gate': ba.looks_like_entity(g['query']), 'parent_weight': weight,
                      'cand_vector': len(base), 'cand_graph_added': len(added),
                      'cand_graph_lifted': len(lifted), 'sec': round(time.time() - tq, 2), 'res': res})
         if progress and (k + 1) % 20 == 0:
             sys.stderr.write('  %d/%d  %.0fs\n' % (k + 1, len(gold), time.time() - t0))
     cfg = {'index_chunks': len(emb), 'embedder': ba.E5_MODEL, 'reranker': ba.RERANK_MODEL if ce is not None else 'none',
-           'device': str(dev), 'topk': ba.TOPK_RETRIEVE, 'topn': TOPN,
+           'device': str(dev), 'topk': ba.TOPK_RETRIEVE, 'topn': TOPN, 'parent_weight': weight,
            'sec_per_q': round((time.time() - t0) / max(len(rows), 1), 2)}
     # expand_1hop degrades to [] on any failure, by design — a broken graph must never break
     # recall. In an eval that same silence is a lie: every graph row equals its vector row and
@@ -209,9 +210,9 @@ def summarize(rows):
 
 
 def print_table(summary, cfg, gold_file):
-    print('\nRETRIEVAL EVAL · gold=%s · index=%d chunks · %s + %s · %s · %.2fs/question'
+    print('\nRETRIEVAL EVAL · gold=%s · index=%d chunks · %s + %s · parent_weight=%s · %s · %.2fs/question'
           % (Path(gold_file).name, cfg['index_chunks'], cfg['embedder'].split('/')[-1],
-             cfg['reranker'].split('/')[-1], cfg['device'], cfg['sec_per_q']))
+             cfg['reranker'].split('/')[-1], cfg['parent_weight'], cfg['device'], cfg['sec_per_q']))
     print('%-11s %-7s %4s  %-9s %-6s %-7s  %s'
           % ('class', 'mode', 'n', 'Recall@12', 'MRR', 'nDCG@12', 'threshold'))
     for (name, mode), s in summary.items():
@@ -230,20 +231,28 @@ def print_table(summary, cfg, gold_file):
 
 
 def write_sqlite(summary, cfg, gold_file, scores_file):
-    """Append one row per class/mode, so a later run can be diffed against this one."""
+    """Append one row per class/mode, so a later run can be diffed against this one.
+
+    A gold_eval table from before `parent_weight` gets the column added; its old rows keep
+    NULL there, meaning "not recorded", because the weight they ran with is unknown."""
     db = os.getenv('TURNSTATE_DB', 'turnstate.db')
     try:
         con = sqlite3.connect(str(db), timeout=5.0)
+        con.execute('BEGIN IMMEDIATE')  # two runs at once must not both add the column
         con.execute("""CREATE TABLE IF NOT EXISTS gold_eval(
             ts TEXT, gold_file TEXT, scores_file TEXT, cls TEXT, mode TEXT, n INTEGER,
             recall12 REAL, mrr REAL, ndcg12 REAL, embedder TEXT, reranker TEXT,
-            index_chunks INTEGER, node TEXT)""")
+            index_chunks INTEGER, node TEXT, parent_weight REAL)""")
+        if 'parent_weight' not in {c[1] for c in con.execute('PRAGMA table_info(gold_eval)')}:
+            con.execute('ALTER TABLE gold_eval ADD COLUMN parent_weight REAL')
         ts = datetime.datetime.now().isoformat(timespec='seconds')
         for (name, mode), s in summary.items():
-            con.execute('INSERT INTO gold_eval VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            con.execute('INSERT INTO gold_eval(ts, gold_file, scores_file, cls, mode, n, recall12, mrr, '
+                        'ndcg12, embedder, reranker, index_chunks, node, parent_weight) '
+                        'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                         (ts, Path(gold_file).name, Path(scores_file).name, name, mode, s['n'],
                          s['recall'], s['mrr'], s['ndcg'], cfg['embedder'], cfg['reranker'],
-                         cfg['index_chunks'], platform.node()))
+                         cfg['index_chunks'], platform.node(), cfg['parent_weight']))
         con.commit(); con.close()
         return str(db)
     except Exception as e:
