@@ -467,3 +467,51 @@ def test_an_unknown_home_folder_in_sgm_model_cache_is_a_fail_line(tmp_path, monk
 
     monkeypatch.setenv("SGM_BACKEND", "torch")               # torch never reads the variable
     assert doctor.check_models()[0] == doctor.OK
+
+
+# ------------------------------------------------------------------ `~` in the Hugging Face variables (issue #35)
+def _only_cache_variable(monkeypatch, tmp_path, name, value, backend="onnx"):
+    """`name` is the only cache variable set, and the home folder is tmp_path/home."""
+    for other in ("HF_HUB_CACHE", "HF_HOME", "XDG_CACHE_HOME", "SENTENCE_TRANSFORMERS_HOME", "SGM_RERANK"):
+        monkeypatch.delenv(other, raising=False)
+    monkeypatch.setenv("SGM_BACKEND", backend)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    monkeypatch.setenv("SGM_TEST_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv(name, value)
+
+
+@pytest.mark.parametrize("value", ["~/c", "$SGM_TEST_HOME/c"])
+@pytest.mark.parametrize("name,below", [("HF_HUB_CACHE", ""), ("HF_HOME", "hub"),
+                                        ("XDG_CACHE_HOME", "huggingface/hub")])
+def test_hugging_face_variables_are_read_as_huggingface_hub_reads_them(tmp_path, monkeypatch, name, below, value):
+    """It expands `~` and $VARS in all three. Taken literally, a downloaded model looks missing."""
+    _only_cache_variable(monkeypatch, tmp_path, name, value)
+    assert doctor.check_models()[0] == doctor.WARN
+    (tmp_path / "home" / "c" / below / E5_FOLDER).mkdir(parents=True)
+    assert doctor.check_models()[0] == doctor.OK
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows guesses a folder for any user name")
+@pytest.mark.parametrize("name", ["HF_HUB_CACHE", "HF_HOME", "XDG_CACHE_HOME"])
+def test_an_unknown_home_folder_in_a_hugging_face_variable_is_a_fail_line(tmp_path, monkeypatch, name):
+    _only_cache_variable(monkeypatch, tmp_path, name, "~sgm-no-such-user/c")
+    status, what, fix = doctor.check_models()
+    assert status == doctor.FAIL and name + "=~sgm-no-such-user/c" in what and "full path" in fix
+
+
+@pytest.mark.parametrize("where", ["home", "."])
+def test_a_tilde_in_sentence_transformers_home_is_looked_up_both_ways(tmp_path, monkeypatch, where):
+    """sentence-transformers hands it over unexpanded: huggingface_hub 2.x downloads to the home
+    folder, 1.5 and older to a folder literally named `~` below the current directory."""
+    monkeypatch.chdir(tmp_path)
+    _only_cache_variable(monkeypatch, tmp_path, "SENTENCE_TRANSFORMERS_HOME", "~/st", backend="torch")
+    assert doctor.check_models()[0] == doctor.WARN
+    (tmp_path / where / ("st" if where == "home" else "~/st") / E5_FOLDER).mkdir(parents=True)
+    assert doctor.check_models()[0] == doctor.OK
+
+
+def test_an_unknown_home_folder_in_sentence_transformers_home_does_not_crash(tmp_path, monkeypatch):
+    """Not a FAIL: the light backend never reads this variable."""
+    _only_cache_variable(monkeypatch, tmp_path, "SENTENCE_TRANSFORMERS_HOME", "~sgm-no-such-user/st")
+    assert doctor.check_models()[0] == doctor.WARN

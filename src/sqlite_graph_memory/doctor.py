@@ -89,34 +89,42 @@ def check_embeddings(system=None, machine=None):
         torch.__version__, sentence_transformers.__version__), ''
 
 
+def _env_folder(name):
+    """The folder an environment variable names, with a leading `~` as the home folder.
+    ValueError, worded for the report, when it is a `~name` that matches no user."""
+    folder = os.path.expanduser(os.environ[name])
+    if folder.startswith('~'):
+        raise ValueError('%s=%s names a home folder that does not exist.' % (name, os.environ[name]))
+    return folder
+
+
 def _hf_cache_dirs():
-    roots = []
+    """The Hugging Face cache, read the way huggingface_hub.constants does: `~`, then $VARS."""
     if os.getenv('HF_HUB_CACHE'):
-        roots.append(Path(os.environ['HF_HUB_CACHE']))
+        hub = Path(os.path.expandvars(_env_folder('HF_HUB_CACHE')))
     elif os.getenv('HF_HOME'):
-        roots.append(Path(os.environ['HF_HOME']) / 'hub')
+        hub = Path(os.path.expandvars(_env_folder('HF_HOME'))) / 'hub'
+    elif os.getenv('XDG_CACHE_HOME'):
+        hub = Path(os.path.expandvars(_env_folder('XDG_CACHE_HOME'))) / 'huggingface' / 'hub'
     else:
-        xdg = os.getenv('XDG_CACHE_HOME')
-        base = Path(xdg) if xdg else Path.home() / '.cache'
-        roots.append(base / 'huggingface' / 'hub')
-
-    if os.getenv('SENTENCE_TRANSFORMERS_HOME'):
-        roots.append(Path(os.environ['SENTENCE_TRANSFORMERS_HOME']))
-
-    return [r for r in roots if r]
+        hub = Path.home() / '.cache' / 'huggingface' / 'hub'
+    roots = [hub]
+    st = os.getenv('SENTENCE_TRANSFORMERS_HOME')
+    if st:
+        # sentence-transformers passes this on as it is. huggingface_hub 2.x expands a `~` there;
+        # 1.5 and older take it for a folder of that name. So the models can be in either.
+        roots += [Path(st), Path(os.path.expanduser(st))]
+    return list(dict.fromkeys(roots))
 
 
 def _model_cache_dirs(is_onnx):
     """Where the models are looked for. SGM_MODEL_CACHE replaces the Hugging Face cache for the
     light backend, as in onnx_backend._fetch(); the torch backend never reads it. A leading `~` is
-    the home folder there too, and one that names no such folder is a ValueError here."""
+    the home folder there too."""
     own = os.getenv('SGM_MODEL_CACHE')
     if not (own and is_onnx):
         return _hf_cache_dirs()
-    try:
-        return [Path(own).expanduser()]
-    except RuntimeError as exc:
-        raise ValueError('SGM_MODEL_CACHE=%s names a home folder that does not exist.' % own) from exc
+    return [Path(_env_folder('SGM_MODEL_CACHE'))]
 
 
 def check_models():
@@ -137,7 +145,7 @@ def check_models():
     try:
         dirs = _model_cache_dirs(is_onnx)
     except ValueError as exc:
-        return FAIL, str(exc), 'Set SGM_MODEL_CACHE to a full path, or unset it to use the Hugging Face cache.'
+        return FAIL, str(exc), 'Set it to a full path, or unset it to use the default cache.'
 
     def cached(name):
         folder = 'models--' + name.replace('/', '--')
