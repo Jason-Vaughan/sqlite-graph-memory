@@ -49,8 +49,10 @@ def test_sync_conflict_copy_is_skipped(tmp_path):
 
 
 def test_dot_directories_are_skipped(tmp_path):
-    found = iter_notes(_vault(tmp_path))
-    assert not any(part.startswith(".") for p in found for part in p.parts[:-1])
+    # Relative to the vault: pytest's own folder may sit below a dot-directory (--basetemp).
+    vault = _vault(tmp_path)
+    found = [p.relative_to(vault) for p in iter_notes(vault)]
+    assert found and not any(part.startswith(".") for p in found for part in p.parts[:-1])
 
 
 def test_exclusions_are_overridable(tmp_path, monkeypatch):
