@@ -21,6 +21,10 @@ WHAT AN ADAPTER MAY ADD (all optional)
     info()  'models': [{'name', 'revision', 'license', 'size_mb'}]: shown in the report
     env     BAKEOFF_DEVICE is 'cpu', 'mps' or 'cuda', already resolved from --device
 
+DEVICE. Each result records 'device' (what the adapter was told to use) and runtime.device_used
+(where torch really held memory in the adapter's process). They differ when an adapter ignores
+BAKEOFF_DEVICE. ONNX Runtime, Ollama and an adapter's own child processes are not seen, and read as cpu.
+
 FILES. <out-dir>/<system>/<label>.json holds the raw outputs and the questions with their gold;
 <label>.json.sha256 is its checksum. --resume reuses a file only if the checksum matches its
 bytes AND its digest matches the code, notes, questions, packages, settings and device of this
@@ -91,6 +95,16 @@ def peak_rss_mb():
                      (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN)) * unit / 1e6, 1)
 
 
+def torch_device():
+    """The GPU on which this process holds or held torch memory, else 'cpu'. Never imports torch."""
+    torch = sys.modules.get('torch')
+    if torch and torch.cuda.is_available() and torch.cuda.max_memory_allocated() > 0:
+        return 'cuda'
+    if torch and torch.backends.mps.is_available() and torch.mps.current_allocated_memory() > 0:
+        return 'mps'
+    return 'cpu'
+
+
 def worker(adapter_file, system, vault_dir, work_dir):
     """Serve one adapter: one JSON question per input line, one JSON reply per output line."""
     # Keep the pipes private, so an adapter that prints or reads stdin cannot break the protocol.
@@ -109,13 +123,14 @@ def worker(adapter_file, system, vault_dir, work_dir):
     try:
         t0 = time.perf_counter()
         adapter.setup(Path(vault_dir), Path(work_dir))
-        reply({'setup_sec': round(time.perf_counter() - t0, 3), 'info': adapter.info()})
+        setup_sec, used = round(time.perf_counter() - t0, 3), torch_device()
+        reply({'setup_sec': setup_sec, 'info': adapter.info()})
         for line in inp:
             question = json.loads(line)
             t0 = time.perf_counter()
             got = adapter.ask(question)
             reply({'out': got, 'sec': round(time.perf_counter() - t0, 6)})
-        reply({'peak_rss_mb': peak_rss_mb()})
+        reply({'peak_rss_mb': peak_rss_mb(), 'device_used': used if used != 'cpu' else torch_device()})
     finally:
         if callable(getattr(adapter, 'teardown', None)):
             adapter.teardown()
@@ -166,7 +181,7 @@ def run_digest(system, files, suite, device):
     parts = {
         'schema': SCHEMA, 'system': system, 'device': device,
         'code': {k: bc.file_sha256(p) for k, p in files.items()},
-        'harness': [inspect.getsource(f) for f in (plain_json, worker, ask_all, scored_part, run_pair)],
+        'harness': [inspect.getsource(f) for f in (plain_json, torch_device, worker, ask_all, scored_part, run_pair)],
         'vault': bc.tree_sha256(suite['vault']),
         'questions': suite['questions'],
         'python': sys.version, 'platform': [platform.system(), platform.machine()],
@@ -206,6 +221,8 @@ def ask_all(system, adapter, files, vault_dir, questions, device, log, timeout, 
         env.update(BAKEOFF_DEVICE=device, PYTHONHASHSEED=hash_seed, PYTHONIOENCODING='utf-8')
         if device != 'cuda':
             env['CUDA_VISIBLE_DEVICES'] = ''
+        if device != 'cpu':
+            env['TORCHDYNAMO_DISABLE'] = '1'    # gte-reranker-modernbert compiles itself, which needs a C compiler
         cmd = [sys.executable, str(root / 'bench' / 'bakeoff.py'), '--worker',
                str(root / 'bench' / 'adapters' / Path(adapter).name), system, str(root / 'notes'), str(root / 'work')]
         with open(log, 'a', encoding='utf-8') as err, subprocess.Popen(
@@ -239,7 +256,7 @@ def ask_all(system, adapter, files, vault_dir, questions, device, log, timeout, 
             except BaseException:
                 proc.kill()
                 raise
-    runtime = {'setup_sec': start['setup_sec'], 'peak_rss_mb': end['peak_rss_mb'],
+    runtime = {'setup_sec': start['setup_sec'], 'peak_rss_mb': end['peak_rss_mb'], 'device_used': end['device_used'],
                'sec_per_question': round(sum(r['sec'] for r in rows) / max(len(rows), 1), 6)}
     return rows, runtime, start['info']
 
@@ -468,6 +485,7 @@ def summarize(system, runs):
     info = runs[0]['rec']['info'] or {}
     return {
         'system': system, 'verdict': verdict(gates), 'gates': gates, 'device': runs[0]['rec']['device'],
+        'device_used': sorted({r['rec']['runtime']['device_used'] for r in runs}),
         'models': info.get('models'), 'info': info,
         'digests': {r['suite']['label']: r['rec']['digest'] for r in runs},
         'per_vault': per_vault,
@@ -497,7 +515,8 @@ def report(summaries):
         models = s['models'] if isinstance(s['models'], list) else []
         named = ['%s (license %s, %s MB, revision %s)' % tuple(m.get(k, 'not declared') for k in ('name', 'license', 'size_mb', 'revision'))
                  for m in models if isinstance(m, dict)]
-        out += ['', 'Device: %s. Models: %s.' % (s['device'], ', '.join(named) or 'not declared'), '']
+        out += ['', 'Device: told %s, torch used %s. Models: %s.' % (
+            s['device'], ' and '.join(s['device_used']), ', '.join(named) or 'not declared'), '']
     out += ['Generated vaults share question templates and some whole questions, so the pooled questions are not',
             'independent: read the intervals as too narrow, and never as evidence against template overfitting.', '']
     return '\n'.join(out)

@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -37,7 +38,7 @@ class Adapter:
 
     def info(self):
         return {'models': [{'name': 'toy', 'license': 'MIT', 'size_mb': 1, 'revision': 'r1'}],
-                'device': os.environ['BAKEOFF_DEVICE']}
+                'env': {k: os.environ.get(k) for k in ('BAKEOFF_DEVICE', 'CUDA_VISIBLE_DEVICES', 'TORCHDYNAMO_DISABLE')}}
 
     def setup(self, vault_dir, work_dir):
         print('adapters may print', sys.stdin.read())
@@ -160,7 +161,7 @@ def test_custom_vault_run_keeps_raw_scores_and_passes(bench, capsys):
     row = json.loads((bench.tmp / 'out' / 'good' / 'hand.json').read_text(encoding='utf-8'))['per_question'][0]
     assert row['out']['scores'] == {'margin': 0.25, 'bad': None} and row['gold']['answers'] == ['14 hours']
     assert row['out']['meta'] == {'seen': ['rye', 'sourdough']}
-    assert s['info']['device'] == 'cpu'
+    assert s['device'] == 'cpu' and s['device_used'] == ['cpu']
     assert 'toy (license MIT, 1 MB, revision r1)' in capsys.readouterr().out
 
 
@@ -238,6 +239,26 @@ def test_refuses_to_write_into_bench_and_a_missing_gpu(tmp_path, monkeypatch):
     assert bo.resolve_device('auto') == 'cpu'
     with pytest.raises(SystemExit):
         bo.resolve_device('cuda')
+
+
+@pytest.mark.parametrize('device, cuda_visible, dynamo_off', [('cpu', '', None), ('mps', '', '1'), ('cuda', '0', '1')])
+def test_the_adapter_is_told_its_device_and_keeps_its_gpu(bench, monkeypatch, device, cuda_visible, dynamo_off):
+    monkeypatch.setenv('CUDA_VISIBLE_DEVICES', '0')
+    monkeypatch.delenv('TORCHDYNAMO_DISABLE', raising=False)
+    adapter = bench.tmp / 'adapters' / 'toy.py'
+    _, runtime, info = bo.ask_all('good', adapter, bo.code_files(adapter, adapter.parent), bench.tmp / 'vault', ['Who sells rye?'],
+                                  device, bench.tmp / 'log', 60)
+    assert info['env'] == {'BAKEOFF_DEVICE': device, 'CUDA_VISIBLE_DEVICES': cuda_visible, 'TORCHDYNAMO_DISABLE': dynamo_off}
+    assert runtime['device_used'] == 'cpu', 'the toy adapter ignores the device, and the record must say so'
+
+
+@pytest.mark.parametrize('cuda_bytes, mps_bytes, used', [(0, 0, 'cpu'), (5, 0, 'cuda'), (0, 5, 'mps')])
+def test_torch_device_reports_where_memory_was_used(monkeypatch, cuda_bytes, mps_bytes, used):
+    monkeypatch.setitem(sys.modules, 'torch', SimpleNamespace(
+        cuda=SimpleNamespace(is_available=lambda: True, max_memory_allocated=lambda: cuda_bytes),
+        mps=SimpleNamespace(current_allocated_memory=lambda: mps_bytes),
+        backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: True))))
+    assert bo.torch_device() == used
 
 
 def test_selftest_rejects_every_cheat():
