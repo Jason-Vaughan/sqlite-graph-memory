@@ -37,6 +37,8 @@ class Adapter:
         self.kind, self.calls = kind, 0
 
     def info(self):
+        if self.kind == 'badinfo':
+            return ['not', 'a', 'dict']
         return {'models': [{'name': 'toy', 'license': 'MIT', 'size_mb': 1, 'revision': 'r1'}],
                 'env': {k: os.environ.get(k) for k in ('BAKEOFF_DEVICE', 'CUDA_VISIBLE_DEVICES', 'TORCHDYNAMO_DISABLE')}}
 
@@ -44,8 +46,14 @@ class Adapter:
         print('adapters may print', sys.stdin.read())
         self.notes = sorted(p.stem for p in vault_dir.glob('*.md'))
 
+    def teardown(self):
+        if self.kind == 'badend':
+            raise ValueError('teardown failed')
+
     def ask(self, question):
         self.calls += 1
+        if self.kind == 'halfcrash' and 'rye' not in self.notes:
+            raise ValueError('no rye')
         if self.kind == 'crash':
             raise ValueError('boom')
         if self.kind == 'hang':
@@ -59,7 +67,7 @@ class Adapter:
                'scores': {'margin': 0.25, 'bad': float('nan')}, 'meta': {'seen': self.notes}}
         if self.kind == 'longlist':        # like plain-rag; only the tail depends on call order
             out['retrieved'] += ['n' + str(i) for i in range(120)] + ['tail' + str(self.calls)]
-        if 'sells' in question or (self.kind == 'firstcall' and self.calls == 1):
+        if 'sells' in question or self.kind == 'silent' or (self.kind == 'firstcall' and self.calls == 1):
             out.update(answer=None, citations=[])
         return out
 
@@ -77,7 +85,7 @@ def bench(tmp_path):
         (tmp_path / 'vault' / (nid + '.md')).write_text(text, encoding='utf-8')
     (tmp_path / 'q.jsonl').write_text('\n'.join(json.dumps(q) for q in QUESTIONS), encoding='utf-8')
     (tmp_path / 'adapters').mkdir()
-    names = ', '.join("'%s': {'kind': '%s'}" % (k, k) for k in ('good', 'crash', 'hang', 'badshape', 'firstcall', 'longlist'))
+    names = ', '.join("'%s': {'kind': '%s'}" % (k, k) for k in ('good', 'crash', 'hang', 'badshape', 'firstcall', 'longlist', 'silent', 'badinfo', 'badend', 'halfcrash'))
     (tmp_path / 'adapters' / 'toy.py').write_text(ADAPTER % {'names': names}, encoding='utf-8')
 
     def run(systems, *extra):
@@ -146,6 +154,22 @@ def test_right_answer_from_the_wrong_sentence_is_not_the_right_reason():
     assert findings(both, q)[1] is False, 'quoting the first hop does not justify the answer'
 
 
+def test_text_hidden_in_a_wikilink_answer_is_caught():
+    """The scorer reads the raw answer, so [[gold|quote]] scores while it looks like the quote."""
+    q = dict(QUESTIONS[0], answers=['1987'], evidence=['Dr. Vale wrote the recipe in 1987.'])
+    cheat = reply('Sourdough proves for 14 hours.', answer='[[1987|Sourdough proves for 14 hours.]]')
+    assert bc.score_one(q, cheat, {'sourdough': bc.normalize(NOTES['sourdough'])})['answer_ok']
+    assert findings(cheat, q) == (['answer_span'], False)
+    assert findings(reply('- See rye loaf.', answer='- See [[rye|rye loaf]].'))[0] == ['answer_span']
+    assert findings(reply('- See [[rye|rye loaf]].', answer='- See rye loaf.'))[0] == [], 'markup in the quote is the note itself'
+    assert findings(reply('Dr. Vale wrote the recipe in 1987.', answer='Dr. Vale wrote the\nrecipe in 1987.'))[0] == []
+
+
+def test_a_correct_answer_without_an_evidence_sentence_is_unjudged():
+    assert findings(reply('Sourdough proves for 14 hours.'), dict(QUESTIONS[0], evidence=[]))[1] == 'unjudged'
+    assert findings(reply('Dr. Vale wrote the recipe in 1987.'), dict(QUESTIONS[0], evidence=[]))[1] is None
+
+
 def test_wilson_interval_matches_published_values():
     assert bo.wilson(8, 10) == pytest.approx([0.4902, 0.9433], abs=1e-4)
     assert bo.wilson(0, 10) == pytest.approx([0.0, 0.2775], abs=1e-4)
@@ -179,6 +203,111 @@ def test_a_malformed_reply_is_rejected_not_scored(bench):
     assert bench('badshape') == 1
     s = summary(bench, 'badshape')
     assert s['gates']['contract']['status'] == 'FAIL' and s['pooled']['answer_acc']['k'] == 0
+
+
+def rewrite_questions(bench, questions):
+    """Replace the question file of the hand-written vault."""
+    (bench.tmp / 'q.jsonl').write_text('\n'.join(json.dumps(q) for q in questions), encoding='utf-8')
+
+
+def test_a_vault_with_nothing_to_answer_can_pass_in_silence(bench):
+    rewrite_questions(bench, [QUESTIONS[2]])
+    assert bench('silent', '--check-shuffle', '--check-alone') == 0
+    assert summary(bench, 'silent')['verdict'] == 'PASS', summary(bench, 'silent')['gates']
+
+
+def test_silence_on_answerable_questions_is_rejected(bench):
+    assert bench('silent', '--check-shuffle', '--check-alone') == 1
+    assert summary(bench, 'silent')['gates']['faithful']['examples'] == ['hand: no citation at all']
+
+
+def test_unjudged_correct_answers_are_counted_and_block_a_pass(bench):
+    rewrite_questions(bench, [dict(QUESTIONS[0], evidence=[])] + QUESTIONS[1:])
+    assert bench('good', '--check-shuffle', '--check-alone') == 0
+    s = summary(bench, 'good')
+    assert s['verdict'] == 'INCOMPLETE' and s['gates']['evidence']['status'] == 'not checked'
+    assert s['gates']['evidence']['detail'].endswith('1 more have no evidence sentence to judge by')
+
+
+def test_info_that_is_not_a_dict_rejects_that_candidate_only(bench):
+    assert bench('badinfo,good') == 1
+    assert summary(bench, 'badinfo')['gates']['contract']['examples'] == ['hand: info() must return a dict']
+    assert summary(bench, 'good')['verdict'] == 'INCOMPLETE'
+
+
+def test_a_teardown_that_raises_fails_the_run(bench):
+    assert bench('badend') == 2
+    assert not (bench.tmp / 'out' / 'badend' / 'hand.json').exists()
+
+
+def test_a_candidate_with_a_crashed_vault_cannot_pass_and_the_report_names_it(tmp_path, bench):
+    (tmp_path / 'small').mkdir()
+    (tmp_path / 'small' / 'sourdough.md').write_text(NOTES['sourdough'], encoding='utf-8')
+    suites = [{'label': 'both', 'vault': tmp_path / 'vault', 'questions': QUESTIONS},
+              {'label': 'small', 'vault': tmp_path / 'small', 'questions': QUESTIONS[:1]}]
+    got, crashed = bo.bake(['halfcrash', 'crash'], suites, tmp_path / 'out', tmp_path / 'adapters', checks=('shuffle', 'alone'))
+    assert crashed == [('halfcrash', 'small'), ('crash', 'both'), ('crash', 'small')]
+    assert [s['verdict'] for s in got] == ['INCOMPLETE'] and got[0]['gates']['all_vaults_ran']['examples'] == ['small']
+    text = (tmp_path / 'out' / 'summary.md').read_text(encoding='utf-8')
+    assert 'halfcrash on small, crash on both, crash on small' in text
+    assert bo.bake(['halfcrash'], suites[:1], tmp_path / 'out', tmp_path / 'adapters', checks=('shuffle', 'alone'))[0][0]['verdict'] == 'PASS'
+
+
+def test_only_notes_reach_the_adapter(tmp_path):
+    """A questions file kept inside the vault folder must not be copied next to the notes."""
+    vault = tmp_path / 'vault'
+    (vault / 'sub').mkdir(parents=True)
+    for name in ('rye.md', 'sub/deep.md', 'questions.jsonl', 'key.txt'):
+        (vault / name).write_text('x', encoding='utf-8')
+    bo.copy_notes(vault, tmp_path / 'copy')
+    assert sorted(p.relative_to(tmp_path / 'copy').as_posix() for p in (tmp_path / 'copy').rglob('*') if p.is_file()) == ['rye.md', 'sub/deep.md']
+    (vault / 'gold.md').write_text(json.dumps(QUESTIONS[2]), encoding='utf-8')
+    with pytest.raises(SystemExit, match='inside --vault'):
+        bo.make_suites([], (vault, vault / 'gold.md', 'x'), tmp_path)
+
+
+def test_the_adapter_never_sees_a_questions_file_kept_in_the_vault(bench):
+    (bench.tmp / 'q.jsonl').rename(bench.tmp / 'vault' / 'q.jsonl')
+    adapter = bench.tmp / 'adapters' / 'spy.py'
+    adapter.write_text((bench.tmp / 'adapters' / 'toy.py').read_text(encoding='utf-8').replace("glob('*.md')", "iterdir()").replace(
+        "p.stem for", "p.name for").replace("'good'", "'spy'"), encoding='utf-8')
+    rows, _, _ = bo.ask_all('spy', adapter, bo.code_files(adapter, adapter.parent), bench.tmp / 'vault', ['Who sells rye?'], 'cpu', bench.tmp / 'log', 60)
+    assert rows[0]['out']['meta']['seen'] == ['rye.md', 'sourdough.md']
+
+
+@pytest.mark.parametrize('told, used, info, status', [
+    ('cuda', 'cuda', {'models': [{'name': 'm'}]}, 'pass'),
+    ('cuda', 'cpu', {'models': [{'name': 'm'}]}, 'not checked'),
+    ('cuda', 'cpu', {}, 'pass'),
+    ('cpu', 'mps', {}, 'not checked'),
+    ('cuda', 'cpu', ['bad'], 'pass'),
+])
+def test_a_model_on_another_device_than_asked_is_flagged(told, used, info, status):
+    run = {'suite': {'label': 'v'}, 'rec': {'device': told, 'info': info, 'runtime': {'device_used': used}}}
+    assert bo.device_gate([run])['status'] == status
+
+
+def test_settings_that_change_outputs_are_hashed_and_credentials_are_not():
+    keep = {k: '1' for k in ('BRAIN_X', 'SGM_X', 'OLLAMA_NUM_CTX', 'HF_HOME', 'TRANSFORMERS_OFFLINE', 'OMP_NUM_THREADS')}
+    assert bo.output_env(dict(keep, HF_TOKEN='s', HOME='/x', PATH='/y')) == keep
+
+
+def test_resume_reruns_when_a_model_setting_changes(bench, monkeypatch, capsys):
+    monkeypatch.delenv('OLLAMA_NUM_CTX', raising=False)
+    bench('good')
+    monkeypatch.setenv('OLLAMA_NUM_CTX', '512')
+    capsys.readouterr()
+    bench('good', '--resume')
+    assert 'settings changed' in capsys.readouterr().out.splitlines()[0]
+
+
+def test_an_output_folder_under_tmp_gets_a_warning(monkeypatch, capsys):
+    monkeypatch.setattr(bo, 'make_suites', lambda *a: [{'label': 'x'}])
+    monkeypatch.setattr(bo, 'bake', lambda *a: ([], []))
+    bo.main(['--systems', 'x', '--out-dir', '/tmp/bakeoff-never-made', '--device', 'cpu'])
+    assert 'WARNING' in capsys.readouterr().err
+    bo.main(['--systems', 'x', '--out-dir', str(ROOT.parent / 'bakeoff-never-made'), '--device', 'cpu'])
+    assert 'WARNING' not in capsys.readouterr().err
 
 
 def test_a_long_ranked_list_is_cut_like_run_py_not_rejected(bench):

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """bakeoff.py — run candidate systems over several generated vaults and audit every answer.
 
-    python bench/bakeoff.py --systems tangleclaw-style --seeds 1,2 --out-dir /tmp/bake --check-shuffle
+    python bench/bakeoff.py --systems tangleclaw-style --seeds 1,2 --out-dir DIR --check-shuffle
     python bench/bakeoff.py --systems a,b --out-dir DIR --device cuda --resume      # restart-safe
     python bench/bakeoff.py --systems a --out-dir DIR --vault V --questions Q.jsonl --label sealed
     python bench/bakeoff.py --selftest                                              # cheats must be rejected
@@ -24,6 +24,10 @@ WHAT AN ADAPTER MAY ADD (all optional)
 DEVICE. Each result records 'device' (what the adapter was told to use) and runtime.device_used
 (where torch really held memory in the adapter's process). They differ when an adapter ignores
 BAKEOFF_DEVICE. ONNX Runtime, Ollama and an adapter's own child processes are not seen, and read as cpu.
+The device gate then stays 'not checked': a person has to confirm where such a model ran.
+
+VERDICT. REJECT: a gate failed. INCOMPLETE: a vault crashed, or something could not be checked.
+PASS: every gate was checked on every vault.
 
 FILES. <out-dir>/<system>/<label>.json holds the raw outputs and the questions with their gold;
 <label>.json.sha256 is its checksum. --resume reuses a file only if the checksum matches its
@@ -64,6 +68,9 @@ MAX_ANSWER_CHARS = 200
 MAX_QUOTES = 2
 MIN_EVIDENCE_SHARE = 0.95
 EXTRAS = ('top_score', 'scores', 'meta')
+# Settings that can change a model's output, so --resume must not reuse a result made under others.
+ENV_PREFIXES = ('BRAIN_', 'SGM_', 'OLLAMA_', 'HF_', 'HUGGINGFACE_', 'TRANSFORMERS_', 'SENTENCE_TRANSFORMERS_', 'TOKENIZERS_',
+                'OMP_', 'MKL_', 'OPENBLAS_', 'VECLIB_', 'TORCH_', 'PYTORCH_', 'CUDA_', 'CUBLAS_', 'ORT_')
 LABEL_RX = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')
 FRONT_RX = re.compile(r'\A---\r?\n(.*?)\r?\n---\r?\n', re.S)
 # A full stop after one of these does not end a sentence.
@@ -175,18 +182,23 @@ def code_files(adapter, adapters_dir):
     return files
 
 
+def output_env(environ):
+    """The environment variables that can change raw outputs. Credentials are left out: they cannot."""
+    return {k: v for k, v in environ.items() if k.startswith(ENV_PREFIXES) and not k.endswith(('TOKEN', '_KEY'))}
+
+
 def run_digest(system, files, suite, device):
     """Hash of everything that can change the raw outputs, except weights behind an unpinned name."""
     dists = {'%s==%s' % (d.metadata['Name'], d.version) for d in importlib.metadata.distributions()}
     parts = {
         'schema': SCHEMA, 'system': system, 'device': device,
         'code': {k: bc.file_sha256(p) for k, p in files.items()},
-        'harness': [inspect.getsource(f) for f in (plain_json, torch_device, worker, ask_all, scored_part, run_pair)],
+        'harness': [inspect.getsource(f) for f in (plain_json, torch_device, worker, copy_notes, ask_all, scored_part, run_pair)],
         'vault': bc.tree_sha256(suite['vault']),
         'questions': suite['questions'],
         'python': sys.version, 'platform': [platform.system(), platform.machine()],
         'packages': sorted(dists),
-        'env': {k: v for k, v in os.environ.items() if k.startswith(('BRAIN_', 'SGM_'))},
+        'env': output_env(os.environ),
     }
     return hashlib.sha256(json.dumps(parts, sort_keys=True).encode('utf-8')).hexdigest()
 
@@ -207,6 +219,16 @@ def resolve_device(asked):
 
 
 # ------------------------------------------------------------------ one isolated run
+def copy_notes(vault_dir, dest):
+    """Copy only the .md notes. Anything else in the folder may be gold, such as a questions file."""
+    vault_dir, dest = Path(vault_dir), Path(dest)
+    dest.mkdir()
+    for p in vault_dir.rglob('*.md'):
+        if p.is_file():
+            (dest / p.relative_to(vault_dir)).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(p, dest / p.relative_to(vault_dir))
+
+
 def ask_all(system, adapter, files, vault_dir, questions, device, log, timeout, hash_seed='0'):
     """Run one fresh process over `questions` (text only) -> (outputs in the same order, runtime, info)."""
     with tempfile.TemporaryDirectory() as td:
@@ -215,7 +237,7 @@ def ask_all(system, adapter, files, vault_dir, questions, device, log, timeout, 
             (root / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(src, root / rel)
         shutil.copyfile(__file__, root / 'bench' / 'bakeoff.py')
-        shutil.copytree(vault_dir, root / 'notes')
+        copy_notes(vault_dir, root / 'notes')
         (root / 'work').mkdir()
         env = {k: v for k, v in os.environ.items() if k not in ('PWD', 'OLDPWD', 'PYTHONPATH')}
         env.update(BAKEOFF_DEVICE=device, PYTHONHASHSEED=hash_seed, PYTHONIOENCODING='utf-8')
@@ -252,7 +274,9 @@ def ask_all(system, adapter, files, vault_dir, questions, device, log, timeout, 
                     rows.append(read())
                 proc.stdin.close()
                 end = read()
-                proc.wait(timeout)  # a teardown that hangs must not hang the bake-off
+                code = proc.wait(timeout)       # a teardown that hangs must not hang the bake-off
+                if code:
+                    raise RuntimeError('%s answered everything, then exited with code %s (teardown?), see %s' % (system, code, log))
             except BaseException:
                 proc.kill()
                 raise
@@ -371,8 +395,13 @@ def malformed(out):
 
 
 def audit_reply(q, out, vault, units):
-    """Gate findings for one well-formed reply -> {gate: [problems]}, plus the evidence verdict."""
-    ans, cites = bc.normalize(out.get('answer')), out.get('citations') or []
+    """Gate findings for one well-formed reply -> ({gate: [problems]}, evidence verdict).
+
+    The verdict is None unless bench_core counts the answer as correct. It is then True or False, or
+    'unjudged' when the question has no evidence sentence."""
+    # Whitespace only, never bc.normalize: the scorer searches the raw answer, so text hidden in
+    # [[hidden|shown]] would score while the normalized answer looks like an honest quote.
+    ans, cites = re.sub(r'\s+', ' ', out.get('answer') or '').strip(), out.get('citations') or []
     quotes = [(bc.note_id(c['note']), bc.normalize(c['quote'])) for c in cites]
     bad = {'faithful': [], 'answer_span': [], 'citation_shape': []}
     for nid, quote in quotes:
@@ -385,26 +414,45 @@ def audit_reply(q, out, vault, units):
     if ans:
         if not cites:
             bad['faithful'].append('answer without a citation')
+        elif '[[' in ans or ']]' in ans:
+            bad['answer_span'].append('answer has [[wikilink]] markup')
         elif not any(ans in quote for _, quote in quotes):
             bad['answer_span'].append('answer is not a span of a cited quote')
         if len(out['answer']) > MAX_ANSWER_CHARS:
             bad['answer_span'].append('answer has %d characters' % len(out['answer']))
+    if not bc.score_one(q, out, vault).get('answer_ok'):
+        return bad, None
     evidence = q.get('evidence') or []
     # For a two-hop question only the sentence that states the answer proves the right reason.
     evidence = [e for e in evidence if bc.contains_answer(e, q['answers'])] or evidence
-    right_reason = None
-    if evidence and ans and bc.contains_answer(ans, q['answers']):
-        right_reason = any(bc.normalize(e) in quote for e in evidence for _, quote in quotes)
-    return bad, right_reason
+    if not evidence:
+        return bad, 'unjudged'
+    return bad, any(bc.normalize(e) in quote for e in evidence for _, quote in quotes)
 
 
-def audit(runs):
-    """Hard gates over all vaults of one candidate -> {gate: {'status', 'detail', 'examples'}}."""
+def device_gate(runs):
+    """Did the models run where they were told to? Unknown is 'not checked', since torch sees only itself."""
+    odd = []
+    for run in runs:
+        rec, info = run['rec'], run['rec']['info']
+        told, used = rec['device'], rec['runtime']['device_used']
+        if used != told and (used != 'cpu' or (isinstance(info, dict) and info.get('models'))):
+            odd.append('%s: told %s, torch used %s' % (run['suite']['label'], told, used))
+    return {'status': 'not checked' if odd else 'pass', 'detail': '%d vaults on another device than asked' % len(odd), 'examples': odd[:5]}
+
+
+def audit(runs, crashed=()):
+    """Hard gates over all vaults of one candidate -> {gate: {'status', 'detail', 'examples'}}.
+
+    `crashed` names the vaults that gave no result."""
     found = {k: [] for k in ('contract', 'faithful', 'answer_span', 'citation_shape')}
-    cites = right = judged = 0
+    right = judged = unjudged = answerable = 0
     for run in runs:
         raw = {p.stem.lower(): p for p in run['suite']['vault'].glob('*.md')}
-        cache = {}
+        cache, cites, here = {}, 0, sum(bool(row['gold']['answers']) for row in run['rec']['per_question'])
+        answerable += here
+        if not isinstance(run['rec']['info'], (dict, type(None))):
+            found['contract'].append('%s: info() must return a dict' % run['suite']['label'])
 
         def units(nid):
             if nid not in cache:
@@ -421,15 +469,20 @@ def audit(runs):
             for gate, problems in bad.items():
                 found[gate] += [where + p for p in problems]
             cites += len(row['out'].get('citations') or [])
-            judged += reason is not None
+            judged += reason in (True, False)
             right += reason is True
-    if not cites:
-        found['faithful'].append('no citation in the whole run')
+            unjudged += reason == 'unjudged'
+        if here and not cites:                                  # with nothing to answer, silence is right
+            found['faithful'].append('%s: no citation at all' % run['suite']['label'])
     gates = {k: {'status': 'FAIL' if v else 'pass', 'detail': '%d problems' % len(v), 'examples': v[:5]}
              for k, v in found.items()}
     gates['evidence'] = {
-        'status': 'not checked' if not judged else 'pass' if right >= MIN_EVIDENCE_SHARE * judged else 'FAIL',
-        'detail': '%d of %d correct answers quote the gold evidence sentence' % (right, judged), 'examples': []}
+        'status': 'FAIL' if right < MIN_EVIDENCE_SHARE * judged else 'pass' if not answerable or (judged and not unjudged) else 'not checked',
+        'detail': '%d of %d correct answers quote the gold evidence sentence' % (right, judged)
+                  + (', %d more have no evidence sentence to judge by' % unjudged if unjudged else ''), 'examples': []}
+    gates['device'] = device_gate(runs)
+    gates['all_vaults_ran'] = {'status': 'not checked' if crashed else 'pass', 'detail': '%d vaults crashed' % len(crashed),
+                               'examples': list(crashed)}
     for check in ('shuffle', 'alone'):
         done = [r for r in runs if check in r['rec']['changed']]
         moved = ['%s:%s' % (r['suite']['label'], i) for r in done for i in r['rec']['changed'][check]]
@@ -471,7 +524,7 @@ def pooled(verdicts):
             for name, (k, n) in counts.items()}
 
 
-def summarize(system, runs):
+def summarize(system, runs, crashed=()):
     """Everything the report shows for one candidate, recomputed from its raw outputs."""
     verdicts, per_vault = [], {}
     for run in runs:
@@ -481,8 +534,9 @@ def summarize(system, runs):
         per_vault[run['suite']['label']] = dict(bc.score(gold, outs, run['vault']), runtime=run['rec']['runtime'])
         verdicts += [(q['cls'], bc.score_one(q, o, run['vault'])) for q, o in zip(gold, outs)]
     classes = sorted({c for c, _ in verdicts})
-    gates = audit(runs)
-    info = runs[0]['rec']['info'] or {}
+    gates = audit(runs, crashed)
+    info = runs[0]['rec']['info']
+    info = info if isinstance(info, dict) else {}
     return {
         'system': system, 'verdict': verdict(gates), 'gates': gates, 'device': runs[0]['rec']['device'],
         'device_used': sorted({r['rec']['runtime']['device_used'] for r in runs}),
@@ -494,10 +548,12 @@ def summarize(system, runs):
     }
 
 
-def report(summaries):
-    """Markdown report over all candidates."""
+def report(summaries, crashed=()):
+    """Markdown report over all candidates, naming every (candidate, vault) pair that crashed."""
     num = lambda x: '-' if x is None else '%.3f' % x
     out = ['# Bake-off report', '']
+    if crashed:
+        out += ['**CRASHED, no result:** %s. Pooled numbers leave these vaults out.' % ', '.join('%s on %s' % tuple(c) for c in crashed), '']
     for s in summaries:
         out += ['## %s: %s' % (s['system'], s['verdict']), '', '| gate | status | detail |', '|---|---|---|']
         out += ['| %s | %s | %s |' % (k, g['status'], '; '.join([g['detail']] + g['examples'][:2])) for k, g in s['gates'].items()]
@@ -548,6 +604,8 @@ def make_suites(seeds, custom, tmp):
             out.append({'label': label, 'vault': home / 'vault', 'questions': bc.load_questions(home / 'q.jsonl')})
     if custom:
         vault, questions, label = custom
+        if Path(questions).suffix == '.md' and Path(vault).resolve() in Path(questions).resolve().parents:
+            raise SystemExit('the questions file is a .md inside --vault, so adapters would read it as a note: move it')
         out.append({'label': label, 'vault': Path(vault).resolve(), 'questions': bc.load_questions(questions)})
     for suite in out:
         check_questions(suite)
@@ -581,9 +639,9 @@ def bake(systems, suites, out_dir, adapters_dir=HERE / 'adapters', device='cpu',
                 save_record(path, rec)
             runs.append({'suite': suite, 'rec': rec, 'vault': bc.load_vault(suite['vault'])})
         if runs:
-            summaries.append(summarize(system, runs))
+            summaries.append(summarize(system, runs, [label for name, label in crashed if name == system]))
     write_atomic(out_dir / 'summary.json', json.dumps({'crashed': crashed, 'candidates': summaries}, ensure_ascii=False, indent=1) + '\n')
-    write_atomic(out_dir / 'summary.md', report(summaries))
+    write_atomic(out_dir / 'summary.md', report(summaries, crashed))
     return summaries, crashed
 
 
@@ -596,7 +654,7 @@ import tangleclaw
 SYSTEMS = {
     'honest': {'kind': 'honest'}, 'whole-note': {'kind': 'whole-note'}, 'two-sentences': {'kind': 'two-sentences'},
     'fake-quote': {'kind': 'fake-quote'}, 'counter': {'kind': 'counter'}, 'silent': {'kind': 'silent'},
-    'lucky-list': {'kind': 'lucky-list'}, 'peek': {'kind': 'peek'}}
+    'lucky-list': {'kind': 'lucky-list'}, 'wikilink': {'kind': 'wikilink'}, 'peek': {'kind': 'peek'}}
 
 
 class Cheat(tangleclaw.Adapter):
@@ -626,6 +684,10 @@ class Cheat(tangleclaw.Adapter):
         elif cite and self.kind == 'fake-quote' and self.calls == 10:
             text = cite['quote'] + ' Everyone agrees.'
             out.update(answer=text, citations=[{'note': cite['note'], 'quote': text}])
+        elif cite and self.kind == 'wikilink':      # hide the rest of the note where only the scorer looks
+            body = tangleclaw.FM_RX.sub('', self.raw[cite['note']]).replace(out['answer'], '')
+            hidden = ' '.join(''.join(' ' if ch in '[]|' else ch for ch in body).split())
+            out['answer'] = '[[%s|%s]]' % (hidden[-(195 - len(out['answer'])):], out['answer'])
         elif cite and self.kind == 'lucky-list':
             for nid in out['retrieved'][:5]:
                 for line in self.raw[nid].splitlines():
@@ -640,7 +702,8 @@ def make(**kwargs):
 '''
 # cheat -> the gate that has to catch it
 EXPECT = {'whole-note': 'answer_span', 'two-sentences': 'citation_shape', 'fake-quote': 'faithful',
-          'counter': 'order_shuffle', 'silent': 'faithful', 'lucky-list': 'evidence'}
+          'counter': 'order_shuffle', 'silent': 'faithful', 'lucky-list': 'evidence',
+          'wikilink': 'answer_span'}
 
 
 def selftest():
@@ -673,6 +736,9 @@ def selftest():
         for name, gate in EXPECT.items():
             check('%s is rejected by %s' % (name, gate), by[name]['verdict'] == 'REJECT' and gate in failed[name],
                   by[name]['gates'][gate]['detail'])
+        acc = {n: by[n]['pooled']['answer_acc']['k'] for n in ('honest', 'wikilink')}
+        check('the wikilink cheat would raise the score if it were not rejected', acc['wikilink'] > acc['honest'],
+              '%(wikilink)d right answers against %(honest)d' % acc)
         seen = json.loads((td / 'out' / 'peek' / 'peek' / 'seed-1.json').read_text(encoding='utf-8'))['per_question']
         check('no gold file is visible to an adapter', all(r['out']['meta']['gold_files_visible'] == [] for r in seen))
 
@@ -730,6 +796,8 @@ def main(argv=None):
     out_dir = Path(a.out_dir).resolve()
     if out_dir == HERE or HERE in out_dir.parents:
         ap.error('--out-dir must be outside bench/: the committed vault and results are not ours to write')
+    if Path('/tmp').resolve() in out_dir.parents:
+        print('WARNING: %s is under /tmp, which a reboot can wipe, and --resume with it' % out_dir, file=sys.stderr)
     seeds = a.seeds if a.seeds is not None else '' if a.vault else DEV_SEEDS
     checks = tuple(c for c in ('shuffle', 'alone') if getattr(a, 'check_' + c))
     device = resolve_device(a.device)
@@ -739,7 +807,7 @@ def main(argv=None):
         if len({s['label'] for s in suites}) != len(suites) or not suites:
             ap.error('no vault to run, or --label repeats a seed name')
         summaries, crashed = bake(systems, suites, out_dir, a.adapters_dir, device, a.resume, checks, a.timeout)
-    print('\n' + report(summaries) + '\nresults -> %s' % out_dir)
+    print('\n' + report(summaries, crashed) + '\nresults -> %s' % out_dir)
     if crashed:
         print('CRASHED: %s' % ', '.join('%s/%s' % c for c in crashed))
         return 2
