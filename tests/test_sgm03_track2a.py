@@ -224,12 +224,13 @@ def test_long_sentence_is_quoted_whole_and_answered_with_a_short_span(tmp_path, 
 def test_quotes_stay_verbatim_in_messy_markdown(tmp_path):
     body = ('Dr. J. Vale runs release 4.2.1 of the\r\n[[tide-table|tide\r\ntable]] daily. It e.g. warns us.\r\n\r\n'
             '| reef | depth |\r\n|---|---|\r\n| Skerry | 12 m |\r\n\r\n1. Na\u00efve caf\u00e9 crew \u2014 on deck.\r\n'
-            '> Quoted *line*.\r\n\r\n```\r\nskip = "this. Code"\r\n```\r\n')
+            '> Quoted *line*.\r\n\r\nSee [[tide-table|a|b]] now. See [[tide-table#noon]] too.\r\n\r\n```\r\nskip = "this. Code"\r\n```\r\n')
     a = build(tmp_path, dict(CREW, **{'vale-log': body}))
     mine = [s for i, s, _ in a.sents if a.ids[i] == 'vale-log']
     assert 'Dr. J. Vale runs release 4.2.1 of the tide table daily.' in mine
     assert 'Na\u00efve caf\u00e9 crew \u2014 on deck.' in mine
     assert not any('skip' in s for s in mine)
+    assert not any('[[' in s or ']]' in s for s in mine)         # answers must be plain text
     assert all(s in a.vault[a.ids[i]] for i, s, _ in a.sents)
 
 
@@ -251,6 +252,7 @@ def test_teardown_releases_models_and_is_safe_to_repeat(tmp_path):
 
 def test_teardown_empties_the_gpu_cache(monkeypatch):
     calls = []
+    monkeypatch.delenv('BAKEOFF_DEVICE', raising=False)
     fake = types.SimpleNamespace(mps=types.SimpleNamespace(empty_cache=lambda: calls.append('mps')))
     monkeypatch.setitem(sys.modules, 'torch', fake)
     MOD.make(device='mps').teardown()
@@ -258,11 +260,33 @@ def test_teardown_empties_the_gpu_cache(monkeypatch):
     assert calls == ['mps']
 
 
+def test_harness_device_is_the_default_and_an_argument_overrides_it(monkeypatch, tmp_path):
+    assert MOD.SYSTEMS == {'sgm03-track2a': {}}                  # no pinned device to override the harness
+    monkeypatch.setattr(MOD.ba, 'backend', lambda env=None: 'torch')
+    monkeypatch.setenv('BAKEOFF_DEVICE', 'cuda')
+    assert MOD.pick_device() == 'cuda' and MOD.pick_device('cpu') == 'cpu'
+    a = MOD.make(models=(FakeEncoder(), FakeReranker()))
+    (tmp_path / 'one.md').write_text('# One\n\nOne note about salt.\n', encoding='utf-8')
+    a.setup(tmp_path, tmp_path)
+    assert a.info()['config']['device'] == 'cuda'                # the resolved device, not 'auto'
+
+
+def test_models_are_loaded_at_the_declared_revisions(monkeypatch):
+    seen = []
+    record = lambda name, revision=None, device=None: seen.append((name, revision, device))
+    monkeypatch.setitem(sys.modules, 'sentence_transformers',
+                        types.SimpleNamespace(SentenceTransformer=record, CrossEncoder=record))
+    monkeypatch.setattr(MOD.ba, 'backend', lambda env=None: 'torch')
+    MOD.load_models('cuda')
+    assert seen == [(m['name'], m['revision'], 'cuda') for m in MOD.make().info()['models']]
+
+
 @pytest.mark.parametrize('cuda, mps, want', [(True, True, 'cuda'), (False, True, 'mps'), (False, False, 'cpu')])
 def test_auto_device_prefers_cuda_then_mps(monkeypatch, cuda, mps, want):
     flag = lambda v: types.SimpleNamespace(is_available=lambda: v)
     monkeypatch.setitem(sys.modules, 'torch', types.SimpleNamespace(
         cuda=flag(cuda), backends=types.SimpleNamespace(mps=flag(mps))))
+    monkeypatch.delenv('BAKEOFF_DEVICE', raising=False)
     monkeypatch.setattr(MOD.ba, 'backend', lambda env=None: 'torch')
     assert MOD.pick_device('auto') == want and MOD.pick_device('cpu') == 'cpu'
     monkeypatch.setattr(MOD.ba, 'backend', lambda env=None: 'onnx')
@@ -270,10 +294,11 @@ def test_auto_device_prefers_cuda_then_mps(monkeypatch, cuda, mps, want):
 
 
 def test_settings_are_disclosed_and_unknown_ones_refused():
-    cfg = MOD.make(**MOD.SYSTEMS['sgm03-track2a']).info()['config']
-    assert set(MOD.DEFAULTS) <= set(cfg) and cfg['device'] == 'cpu'
-    for model in cfg['models'].values():
-        assert len(model['revision']) == 40 and model['license'] and model['weights_mb'] > 0
+    info = MOD.make(**MOD.SYSTEMS['sgm03-track2a']).info()
+    cfg = info['config']
+    assert set(MOD.DEFAULTS) <= set(cfg)
+    for model in info['models']:
+        assert set(model) == {'name', 'revision', 'license', 'size_mb'} and len(model['revision']) == 40
     assert 'what' in cfg['sentence_openers'] and 'committed' in cfg['fitted_on']
     with pytest.raises(ValueError, match='pair_margn'):
         MOD.make(pair_margn=1)

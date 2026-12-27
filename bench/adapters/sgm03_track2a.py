@@ -17,6 +17,7 @@ cross-encoder are the ones `sqlite-graph-memory` already uses. What changes is t
    answer is the second sentence and both sentences are cited. Nothing is joined or rewritten.
 5. Support check. See `_support()`: one rule for questions that name something, one for those that do not.
 """
+import os
 import re
 import sys
 from pathlib import Path
@@ -31,13 +32,15 @@ from bench_core import WIKI_RX, normalize  # noqa: E402
 from sqlite_graph_memory import brain_ask as ba  # noqa: E402
 from sqlite_graph_memory import index_notes as ix  # noqa: E402
 
-SYSTEMS = {'sgm03-track2a': {'device': 'cpu'}}     # CPU so a laptop and a CI runner do the same arithmetic
+# The device comes from BAKEOFF_DEVICE, else the best one present. For a row that has to reproduce on a CPU
+# runner, set BAKEOFF_DEVICE=cpu.
+SYSTEMS = {'sgm03-track2a': {}}
 
 MODELS = {
     'embedder': {'name': ba.E5_MODEL, 'revision': 'd128750597153bb5987e10b1c3493a34e5a4502a',
-                 'license': 'MIT', 'weights_mb': 1112},
+                 'license': 'MIT', 'size_mb': 1112},
     'reranker': {'name': ba.RERANK_MODEL, 'revision': '1427fd652930e4ba29e8149678df786c240d8825',
-                 'license': 'Apache-2.0', 'weights_mb': 471},
+                 'license': 'Apache-2.0', 'size_mb': 471},
 }
 DEFAULTS = {
     'hop_weight': 0.7,        # share of the seed's z-score a linked note inherits
@@ -61,8 +64,9 @@ DIGITS = 3                    # model scores are rounded, then ties break on the
 FM_RX = re.compile(r'^---\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|$)', re.S)
 BLOCK_RX = re.compile(r'^\s*(?:[-*+]\s+|\d+[.)]\s+|>\s?|\|)')
 MARKER_RX = re.compile(r'^\s*(?:[-*+]\s+|\d+[.)]\s+|>\s?)+')
-SPLIT_RX = re.compile(r'(?<=[.!?])["\')\]]*\s+(?=["\'(\[]*[^\W_a-z])')
-ABBREV_RX = re.compile(r'(?:^|[\s("\'])(?:[^\W\d_a-z]|Mr|Mrs|Ms|Dr|Prof|St|Sr|Jr|vs|etc|e\.g|i\.e|cf|approx|Inc|Ltd|Co|Capt|Lt|Sgt|Rev|Hon)\.$')
+# Sentence ends and abbreviations as bench/bakeoff.py defines them, so a quote is one sentence there too.
+SPLIT_RX = re.compile(r'(?<=[.!?])["\')\]]*\s+(?=["\'(\[\u201c-]|[^\W_a-z])')
+ABBREV_RX = re.compile(r'(?:^|[\s(])(?:[A-Z]|Dr|Mr|Mrs|Ms|Prof|St|Jr|Sr|No|vs|etc|approx|e\.g|i\.e)\.$')
 WORD_RX = re.compile(r"[^\W_]+(?:['\u2019.-][^\W_]+)*")
 POSS_RX = re.compile(r"['\u2019]s$", re.I)
 
@@ -113,21 +117,21 @@ def split_sentences(block):
     for m in WIKI_RX.finditer(raw):
         plain += raw[last:m.start()]
         label = m.group(2) or m.group(1)
-        spans.append((len(plain), len(plain) + len(label), m.group(1).split('#')[0]))
+        spans.append((len(plain), m.group(1).split('#')[0]))
         plain += label
         last = m.end()
     plain += raw[last:]
     cuts = [0]
     for m in SPLIT_RX.finditer(plain):
         head = plain[cuts[-1]:m.start()]
-        if not ABBREV_RX.search(head) and not any(a < m.end() and m.start() < b for a, b, _ in spans):
+        if not ABBREV_RX.search(head):
             cuts.append(m.end())
     cuts.append(len(plain))
     out = []
     for a, b in zip(cuts, cuts[1:]):
         s = re.sub(r'\s+', ' ', plain[a:b]).strip()
         if s:
-            out.append((s, [t for x, _, t in spans if a <= x < b]))
+            out.append((s, [t for x, t in spans if a <= x < b]))
     return out
 
 
@@ -142,11 +146,13 @@ def zscore(x):
 
 
 def pick_device(device='auto'):
-    """'auto' -> cuda, then mps, then cpu. Anything else is returned unchanged."""
-    if device != 'auto':
-        return device
+    """'auto' -> BAKEOFF_DEVICE if set, else cuda, mps or cpu. An explicit device wins; ONNX always runs on cpu."""
     if ba.backend() == 'onnx':
         return 'cpu'
+    if device == 'auto':
+        device = os.environ.get('BAKEOFF_DEVICE') or 'auto'
+    if device != 'auto':
+        return device
     import torch
     return 'cuda' if torch.cuda.is_available() else 'mps' if torch.backends.mps.is_available() else 'cpu'
 
@@ -172,8 +178,10 @@ class Adapter:
         self.enc = self.ce = None
 
     def info(self):
-        """Leaderboard metadata with every setting and word list that can change an answer."""
+        """Leaderboard metadata with every setting and word list that can change an answer. After setup(),
+        `device` is the one really used."""
         return {'version': 'experimental', 'url': 'https://github.com/Jason-Vaughan/sqlite-graph-memory/issues/40',
+                'models': [dict(m) for m in MODELS.values()],
                 'config': dict(
                     self.p, device=self.device, backend=ba.backend(), models=MODELS, topn=TOPN, max_answer_chars=MAX_ANSWER,
                     score_digits=DIGITS, retrieval='e5 cosine per note, z-scored per query, + 1 outgoing wikilink hop',
@@ -202,7 +210,7 @@ class Adapter:
             metas.append(fm)
             for b in blocks(text):
                 for s, links in split_sentences(b):
-                    if s in whole and WORD_RX.search(s):
+                    if s in whole and WORD_RX.search(s) and '[[' not in s and ']]' not in s:   # broken link markup
                         self.sents.append((i, s, [self._resolve(t) for t in links]))
             texts = ix._chunk_note(paths[k])[1] or ['passage: ' + self.titles[-1]]
             chunks += texts
