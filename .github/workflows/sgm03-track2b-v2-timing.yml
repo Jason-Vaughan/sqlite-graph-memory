@@ -1,0 +1,96 @@
+name: sgm03-track2b-v2-timing
+
+# TEMPORARY, never to be merged. Measures one bench run of sgm03-track2b-v2 on a stock
+# GitHub CPU runner: wall-clock time, peak memory, and whether the metrics come out the same.
+# No Hugging Face cache on purpose: the cold run includes the model download, the warm run does not.
+
+on:
+  pull_request:
+    branches: [exp/sgm-03-base]
+
+permissions:
+  contents: read
+
+jobs:
+  timing:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      TORCHDYNAMO_DISABLE: '1'
+      MEASURED: aa4d1701955ac47f55e5146d4855c91d5bf28392
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: only this workflow differs from the measured commit
+        run: |
+          git diff --stat "$MEASURED" HEAD
+          test "$(git diff --name-only "$MEASURED" HEAD)" = .github/workflows/sgm03-track2b-v2-timing.yml
+      - name: runner hardware
+        run: |
+          grep PRETTY_NAME /etc/os-release; lscpu | grep -E 'Model name|^CPU\(s\)|Thread|Core'; free -h; df -h /
+          test -x /usr/bin/time || { sudo apt-get update -q; sudo apt-get install -y -q time; }
+      - name: install (CPU torch as bench/requirements.txt says, then bench/requirements.txt)
+        run: |
+          start=$(date +%s)
+          python -m pip install --upgrade pip
+          python -m pip install torch==2.4.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r bench/requirements.txt
+          echo $(( $(date +%s) - start )) > /tmp/install.sec
+          python -m pip freeze | grep -iE '^(torch|numpy|transformers|sentence-transformers|tokenizers|huggingface)'
+          python -c "import torch; print('torch threads', torch.get_num_threads(), 'cuda', torch.cuda.is_available())"
+      - name: cold run (downloads the models)
+        run: |
+          test ! -e ~/.cache/huggingface/hub
+          /usr/bin/time -v -o /tmp/cold.time python bench/run.py --system sgm03-track2b-v2 --out /tmp/track2b-v2-gha.json
+          cat /tmp/cold.time; du -shL ~/.cache/huggingface/hub/models--*/snapshots
+      - name: warm run (models already on disk)
+        run: |
+          /usr/bin/time -v -o /tmp/warm.time python bench/run.py --system sgm03-track2b-v2 --out /tmp/track2b-v2-gha-warm.json
+          cat /tmp/warm.time
+      - name: summary, red if any metric differs from the committed-vault figures
+        run: |
+          cat > /tmp/summary.py <<'PY'
+          import hashlib, json, re, sys
+          from pathlib import Path
+          WANT = {'recall@5': 1.0, 'recall@10': 1.0, 'answer_acc': round(66 / 69, 4), 'abstain_correct': 1.0, 'false_abstain': round(1 / 69, 4)}
+          def timed(name):
+              t = Path('/tmp/%s.time' % name).read_text()
+              kb = int(re.search(r'Maximum resident set size \(kbytes\): (\d+)', t).group(1))
+              return re.search(r'Elapsed \(wall clock\) time .*?: ([\d:.]+)$', t, re.M).group(1), kb
+          print('install: %s s' % Path('/tmp/install.sec').read_text().strip())
+          bad, replies = False, []
+          for name, path in (('cold', '/tmp/track2b-v2-gha.json'), ('warm', '/tmp/track2b-v2-gha-warm.json')):
+              r = json.loads(Path(path).read_text(encoding='utf-8'))
+              wall, kb = timed(name)
+              print('\n%s: wall %s | peak RSS %d KB = %.0f MiB | runtime %s | device %s'
+                    % (name, wall, kb, kb / 1024, json.dumps(r['runtime']), r['system']['config'].get('device')))
+              for k, v in r['metrics']['overall'].items():
+                  drift = '' if k not in WANT else ' want %.4f drift %+.4f' % (WANT[k], v - WANT[k])
+                  print('  %-20s %s%s' % (k, v, drift))
+                  bad |= k in WANT and abs(v - WANT[k]) >= 0.00005
+              keep = [[q[k] for k in ('id', 'retrieved', 'answer', 'citations')] for q in r['per_question']]
+              replies.append(keep)
+              print('  replies sha256', hashlib.sha256(json.dumps(keep, sort_keys=True).encode()).hexdigest())
+          same = sum(a == b for a, b in zip(*replies))
+          print('\nidentical replies cold vs warm: %d of %d' % (same, len(replies[0])))
+          print('METRICS ' + ('DIFFER' if bad else 'MATCH'))
+          sys.exit(bad)
+          PY
+          set -o pipefail
+          python /tmp/summary.py | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: keep the results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: track2b-v2-timing
+          path: |
+            /tmp/track2b-v2-gha*.json
+            /tmp/*.time
+            /tmp/install.sec
+          if-no-files-found: ignore
