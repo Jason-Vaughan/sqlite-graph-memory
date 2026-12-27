@@ -258,7 +258,7 @@ class Adapter(tangleclaw.Adapter):
         first = NAME_RX.search(question)
         out = []
         for at, ws in runs:
-            if first and at == first.start() and (len(ws) == 1 or ws[0] in STOP):
+            if ws and first and at == first.start() and (len(ws) == 1 or ws[0] in STOP):
                 ws = ws[1:]
             ws = [w for w in ws if w not in STOP]
             if ws:

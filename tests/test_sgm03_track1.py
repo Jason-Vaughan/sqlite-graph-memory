@@ -457,6 +457,24 @@ def test_a_sentence_that_is_not_verbatim_in_the_note_is_left_out(body):
                 assert c['quote'] in bc.normalize(text)
 
 
+@pytest.mark.parametrize('name', ['T1-A', 'T1-B'])
+@pytest.mark.parametrize('question, answer', [
+    ('I want to know when Amber Lodge opened.', 'Amber Lodge opened in 1907.'),
+    ('A question about Amber Lodge: when was it opened?', 'Amber Lodge opened in 1907.'),
+    ('J. R. Hale built what?', 'J. R. Hale built the porch of Amber Lodge.'),
+    ('I want to know when Marrowgate opened.', None),
+    ('A', None), ('I?', None),
+])
+def test_a_single_capital_letter_may_open_a_question(name, question, answer):
+    """A one-letter word is no name, so nothing is left of it: this raised IndexError."""
+    notes = {'amber-lodge': note('Amber Lodge', 'Amber Lodge opened in 1907. J. R. Hale built the porch of Amber Lodge.')}
+    with Vault(SYSTEMS[name], notes) as a:
+        r = a.ask(question)
+    assert r['answer'] == answer
+    assert r['citations'] == ([{'note': 'amber-lodge', 'quote': answer}] if answer else [])
+    assert answer is None or answer in bc.normalize(notes['amber-lodge'])
+
+
 def test_published_resources_are_whole():
     import hashlib
     entries = t1a.STOP_TEXT.split()
