@@ -18,6 +18,8 @@ Nothing here reads a note's `type:`, its id prefix, or any word list taken from 
 5. Select and gate. A cross-encoder ranks the paths. A SQuAD 2.0 reader sees the whole path but may
    answer only from its last sentence, and must prefer that span to "no answer". A hop that merely
    names the linked note again is dropped, and an accepted hop replaces the single it starts from.
+   When the named thing is itself the subject of the question ("What is Dune meant to solve?"), a hop
+   counts only if the linked sentence or its note's title names that thing: a neighbour's own fact is no answer.
    The margin a path needs grows with how far its relevance lies below the best path (gap_weight).
    A question that names nothing is also held to an absolute relevance (topic_weight, topic_center),
    and its singles are read twice, with and without the note title in front; the two margins are averaged.
@@ -63,6 +65,7 @@ SYSTEMS = {
     'sgm03-track2b-v2-nocap': {'hop_cap': False},
     'sgm03-track2b-v2-contrast': {'contrast': True},
     'sgm03-track2b-v2-nohopbind': {'hop_bind': False},
+    'sgm03-track2b-v2-nodirectbind': {'direct_bind': False},
     'sgm03-track2b-v2-nogap': {'gap_weight': 0.0},
     'sgm03-track2b-v2-notopic': {'topic_weight': 0.0},
     'sgm03-track2b-v2-notitle': {'title_read': False},
@@ -91,6 +94,9 @@ PAST_CUES = {'originally', 'original', 'earlier', 'initial', 'initially', 'previ
 # General English function words. They are never part of a name, even with a capital letter.
 QWORDS = set('''a about after an and are at before by can could did do does during for from had has have how i in
 is of on should the to under was were what when where which who whom whose why will with would'''.split())
+
+# The QWORDS that can stand right before the grammatical subject of an English question.
+AUXILIARIES = 'are can could did do does had has have is should was were will would'.split()
 
 FM_RX = re.compile(r'^---\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|$)', re.S)
 LINK_RX = re.compile(r'\[\[([^\]\|]+)(?:\|[^\]]+)?\]\]')
@@ -333,7 +339,7 @@ class Adapter:
                  hop_cap=True, hop_scorer='ce', license='span', subject_bind=True,
                  hop_bind=True, contrast=False, contrast_gap=0.5, degenerate='target',
                  alias_guard=False, theta_a=5.0, theta_c=1.0, lineage=True,
-                 gap_weight=20.0, topic_weight=5.0, topic_center=1.6, title_read=True):
+                 gap_weight=20.0, topic_weight=5.0, topic_center=1.6, title_read=True, direct_bind=True):
         for value, allowed in ((hop_scorer, ('ce', 'dense-e5')), (degenerate, ('target', 'any-link')),
                                (license, ('margin', 'span', 'off'))):
             if value not in allowed:
@@ -348,6 +354,7 @@ class Adapter:
         self.license = license
         self.subject_bind = bool(subject_bind)
         self.hop_bind = bool(hop_bind)               # with a bound subject, a hop must leave from that subject
+        self.direct_bind = bool(direct_bind)         # a question about the subject itself takes no linked fact
         self.contrast, self.contrast_gap = bool(contrast), float(contrast_gap)   # gap in z units
         self.degenerate = degenerate                 # 'any-link' also drops answers that are links themselves
         self.alias_guard = bool(alias_guard)
@@ -394,6 +401,8 @@ class Adapter:
                 'past_cues': sorted(PAST_CUES) if self.lineage else None,
                 'license': self.license, 'subject_bind': self.subject_bind,
                 'hop_bind': self.subject_bind and self.hop_bind,
+                'direct_bind': self.subject_bind and self.hop_bind and self.direct_bind,
+                'auxiliaries': AUXILIARIES if self.subject_bind and self.hop_bind and self.direct_bind else None,
                 'gap_weight': self.gap_weight, 'topic_weight': self.topic_weight,
                 'topic_center': self.topic_center if self.topic_weight else None, 'title_read': self.title_read,
                 'function_words': sorted(QWORDS) if self.subject_bind else None,
@@ -502,6 +511,18 @@ class Adapter:
         return has_phrase(name, self.low[nid]) or any(
             plain(self.title[t]) == name for _, ls in self.sents[nid] for t, _ in ls)
 
+    @staticmethod
+    def _asked_directly(question, known):
+        """The bound names that are the grammatical subject of the question ("What is Dune meant to solve?").
+
+        Such a name follows an auxiliary verb. In "Where is the owner of Dune?" or "Where is Dune's owner?"
+        the subject is something else, which a link may lead to. Of nested names only the longest counts."""
+        low = ' '.join(question.replace('’', "'").lower().split())
+        longest = [k for k in known if not any(k != other and has_phrase(k, other) for other in known)]
+        return [k for k in longest if re.search(
+            r"(?<!\w)(?:%s) (?:the )?%s(?![\w'])" % ('|'.join(AUXILIARIES), "(?:'s)? ".join(map(re.escape, k.split()))),
+            low)]
+
     # ------------------------------------------------------------------ retrieval
     def _text(self, nid, sentence):
         """The sentence, with the note title in front when the two share no word ("She carries salt.")."""
@@ -605,6 +626,10 @@ class Adapter:
             h['r'] = r
         return singles, hops, licensed
 
+    def _is_about(self, path, name):
+        """Does the last sentence of the path, or the title of the note it stands in, name `name`?"""
+        return has_phrase(name, plain(self.title[path['note']])) or has_phrase(name, plain(path['sentence']))
+
     def _z(self, r):
         """A cross-encoder score on this question's own scale."""
         return (r - self.scale[0]) / self.scale[1]
@@ -644,8 +669,11 @@ class Adapter:
         return names_it(path['read']['said'], names)
 
     def _accepted(self, paths):
-        """Paths that pass the gate, best first, without degenerate hops and shadowed singles."""
-        ok = [p for p in paths if p['score'] > self.tau and not self._is_degenerate(p)]
+        """Paths that pass the gate, best first, without stray or degenerate hops and shadowed singles.
+
+        A hop strays when the question asks about the subject itself and the hop states a fact about something
+        else. It is dropped here, after scoring, so the other paths are judged exactly as if it were allowed."""
+        ok = [p for p in paths if p['score'] > self.tau and not p.get('strays') and not self._is_degenerate(p)]
         hops = [p['via'] for p in ok if p['via']]
         return [p for p in ok if p['via'] or not any(
             v['note'] == p['note'] and v['sentence'] == p['sentence'] and names_it(p['read']['said'], [v['shown']])
@@ -710,6 +738,9 @@ class Adapter:
         paths = [p for p in paths if not p['via']][:READ_TOP] + [p for p in paths if p['via']][:READ_TOP]
         paths.sort(key=lambda p: (-p['r'], p['text']))
         self._score(question, paths, bool(known))
+        asked = self._asked_directly(question, known) if self.hop_bind and self.direct_bind else []
+        for p in paths:
+            p['strays'] = bool(p['via']) and not all(self._is_about(p, k) for k in asked)
         win, contrasted = self._decide(question, paths, licensed)
         shown = win or (paths[0] if paths else None)
         read = shown['read'] if shown else {}

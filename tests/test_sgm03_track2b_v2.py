@@ -220,6 +220,79 @@ def test_bound_hop_must_leave_from_the_subject(build):
     assert free._leaves_from('halcyon', 'Her skipper is Ivo Brandt.', [('ivo', 'Ivo Brandt')], ['halcyon'])
 
 
+CLUB = {
+    'regatta': note('Autumn Regatta', 'Rowers meet by the bridge. Sources: [[tide-tables|tide tables]]. '
+                    'The Autumn Regatta is run by [[vera|Vera Holt]].'),
+    'tide-tables': note('Tide tables', 'They solve the problem of guessing when a channel is deep enough.'),
+    'vera': note('Vera Holt', 'Vera Holt solves crosswords. Vera Holt lives in Leith.'),
+}
+CLUB_READ = says('tide tables', 'Vera Holt.', 'the problem of guessing', 'Leith')
+
+
+def test_question_about_the_subject_itself_takes_no_fact_about_a_linked_thing(ad, build):
+    """D2 with a link left behind: the linked note's own purpose is not the regatta's purpose."""
+    for q in ('What problem is the Autumn Regatta meant to solve?', 'what problem does the autumn regatta solve?'):
+        out = build(CLUB, CLUB_READ).ask(q)
+        assert all(c['note'] == 'regatta' for c in out['citations'])
+        assert out['scores']['bound_to'] and not out['scores']['used_hop']
+        assert build(CLUB, CLUB_READ, direct_bind=False).ask(q)['answer'] == \
+            'They solve the problem of guessing when a channel is deep enough.'
+
+
+def test_question_about_something_described_through_the_subject_still_hops(ad, build):
+    """A bridge question asks about the linked thing, so the linked note may answer it."""
+    for q in ('Where does the person by whom the Autumn Regatta is run live?',
+              "Where does the Autumn Regatta's organiser, by whom it is run, live?"):
+        out = build(CLUB, CLUB_READ).ask(q)
+        assert out['answer'] == 'Vera Holt lives in Leith.' and out['scores']['used_hop']
+        check_quotes(ad, out, CLUB)
+
+
+def test_linked_sentence_that_names_the_subject_may_answer_a_question_about_it(ad, build):
+    notes = {'halcyon': note('Schooner Halcyon', 'Halcyon has a [[log|June log]].'),
+             'log': note('June log', 'The wind was fair. Halcyon left Oban on 9 June.')}
+    out = build(notes, says('June log.', 'on 9 June')).ask('When did Halcyon leave, as the June log has it?')
+    assert out['answer'] == 'Halcyon left Oban on 9 June.'
+    check_quotes(ad, out, notes)
+    hop = {'note': 'log', 'sentence': 'Halcyon left Oban on 9 June.'}
+    a = build(notes)
+    assert a._is_about(hop, 'halcyon') and a._is_about(hop, 'june log') and not a._is_about(hop, 'corrie')
+
+
+@pytest.mark.parametrize('question, known, expected', [
+    ('What is Halcyon made of?', ['halcyon'], ['halcyon']),
+    ('Where did the Halcyon sail?', ['halcyon'], ['halcyon']),
+    ("Where is Halcyon's skipper from?", ['halcyon'], []),
+    ('Where is Halcyon\u2019s skipper from?', ['halcyon'], []),
+    ('Where is the skipper of Halcyon from?', ['halcyon'], []),
+    ('Which port does the crew that sails Halcyon like?', ['halcyon'], []),
+    ("How is Mira's sourdough baked?", ['mira sourdough'], ['mira sourdough']),
+    ("What does the Winter Tour's driver repair?", ['winter', 'winter tour'], []),
+    ('What does the Winter Tour cost?', ['winter', 'winter tour'], ['winter tour']),
+    ('Who maintains Halcyon?', ['halcyon'], []),
+])
+def test_grammatical_subject_of_a_question(ad, question, known, expected):
+    assert ad.Adapter._asked_directly(question, known) == expected
+
+
+def test_dropped_hop_still_sets_the_relevance_the_others_are_held_to(build):
+    """Dropping a hop must never turn a refusal into an answer, so weaker paths keep their penalty."""
+    q, read = 'What problem is the Autumn Regatta meant to solve?', says('tide tables', 'the problem of guessing', 'Rowers')
+    for weight, answered in ((0, True), (10, False)):
+        out = build(CLUB, read, gap_weight=weight).ask(q)
+        assert (out['answer'] is not None) == answered and not out['scores']['used_hop']
+
+
+def test_no_new_answer_can_come_from_the_direct_question_rule(build):
+    """With the rule on, every question the adapter refused before is still refused."""
+    for q in ('What problem is the Autumn Regatta meant to solve?', 'Where does Vera Holt live?',
+              'What does the Autumn Regatta cost?', 'Who runs the Spring Fair?', 'What solves crosswords?'):
+        for weight in (0, 2, 10):
+            off = build(CLUB, CLUB_READ, gap_weight=weight, direct_bind=False).ask(q)
+            on = build(CLUB, CLUB_READ, gap_weight=weight).ask(q)
+            assert on['answer'] is None or off['answer'] is not None
+
+
 MUSEUM = {
     'kite': note('Paper kite', 'The kite is painted with a heron. It hangs in the east stairwell.'),
     'clock': note('Longcase clock', 'The clock loses four minutes a day. Its case is walnut.'),
