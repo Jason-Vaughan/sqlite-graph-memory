@@ -1,0 +1,374 @@
+# -*- coding: utf-8 -*-
+"""Offline tests for bench/adapters/sgm03_track2b_v2.py: fake models, hand-written notes, no download.
+
+Three small archives (a ship's log, a recipe box, a legal practice) written for this file.
+Nothing here comes from bench/make_vault.py.
+"""
+import ast
+import importlib.util
+import re
+import sys
+from pathlib import Path
+
+import pytest
+
+np = pytest.importorskip('numpy')
+BENCH = Path(__file__).resolve().parents[1] / 'bench'
+SOURCE = BENCH / 'adapters' / 'sgm03_track2b_v2.py'
+
+
+@pytest.fixture(scope='module', autouse=True)
+def no_import_leaks():
+    """Undo what loading the adapter adds to sys.path and sys.modules, so other test files see neither."""
+    path, mods = list(sys.path), set(sys.modules)
+    yield
+    sys.path[:] = path
+    for name in set(sys.modules) - mods:
+        if name in ('bench_core', 'sgm03_v2_under_test'):
+            del sys.modules[name]
+
+
+@pytest.fixture(scope='module')
+def ad(no_import_leaks):
+    """The adapter module, loaded by path."""
+    spec = importlib.util.spec_from_file_location('sgm03_v2_under_test', SOURCE)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def note(title, body, **meta):
+    """Markdown for one note."""
+    head = ''.join('%s: %s\n' % kv for kv in meta.items())
+    return '---\ntitle: "%s"\n%s---\n\n%s\n' % (title, head, body)
+
+
+SHIPS = {
+    'halcyon': note('Schooner Halcyon', 'Halcyon hauls frozen herring north. '
+                    'Halcyon is skippered by [[ruth|Ruth Adeyemi]]. Halcyon has a green hull.'),
+    'corrie': note('Ketch Corrie', 'Corrie carries mail. Corrie is skippered by [[ivo|Ivo Brandt]].'),
+    'ruth': note('Ruth Adeyemi', 'Ruth Adeyemi was raised in Cardiff.'),
+    'ivo': note('Ivo Brandt', 'Ivo Brandt left the navy in 2009. Ivo Brandt was raised in Aarhus.'),
+}
+BERTH = {
+    'berth-old': note('Berth order one', 'The harbour office gave the ferry berth 3.', status='superseded',
+                      superseded_by='"[[berth-new]]"'),
+    'berth-new': note('Berth order two', 'The harbour office moved the ferry to berth 9, replacing '
+                      '[[berth-old|the first order]].', status='current'),
+}
+
+
+def words(s):
+    """Lowercase word set."""
+    return set(re.findall(r'\w+', s.lower()))
+
+
+def embed(texts):
+    """Bag-of-words vectors over a hashed vocabulary, normalized. Deterministic across processes."""
+    out = np.zeros((len(texts), 1024), dtype='float32')
+    for i, t in enumerate(texts):
+        for w in words(t) - {'passage', 'query'}:
+            out[i, sum(ord(c) * 31 ** k for k, c in enumerate(w)) % 1024] = 1.0
+    return out / np.maximum(np.linalg.norm(out, axis=1, keepdims=True), 1e-9)
+
+
+def overlap(question, texts):
+    """Selector stand-in: number of shared words."""
+    return [float(len(words(question) & words(t))) for t in texts]
+
+
+def says(*needles, margin=5.0):
+    """Reader stand-in: the first needle found inside a window it may answer from, else "no answer"."""
+    def read(question, texts, windows):
+        """One span per text."""
+        out = []
+        for t, ws in zip(texts, windows):
+            spots = [(t.find(n, a, z), n) for n in needles for a, z in ws if t.find(n, a, z) >= 0]
+            at, n = spots[0] if spots else (ws[0][0], '')
+            out.append({'span': margin if spots else -9.0, 'null': 0.0, 'start': at, 'end': at + len(n)})
+        return out
+    return read
+
+
+@pytest.fixture
+def build(ad, tmp_path, monkeypatch):
+    """Factory: write notes, wire in the fakes, return a ready adapter."""
+    def factory(notes, read=None, selector=overlap, **kw):
+        """One adapter over `notes`."""
+        for old in tmp_path.glob('*.md'):
+            old.unlink()
+        for nid, text in notes.items():
+            (tmp_path / (nid + '.md')).write_bytes(text.encode('utf-8'))
+
+        def fakes(self):
+            """Replace every model."""
+            self.encoder, self.selector, self.reader = embed, selector, read or says()
+        monkeypatch.setattr(ad.Adapter, '_load_models', fakes)
+        a = ad.make(**kw)
+        a.setup(tmp_path, tmp_path)
+        return a
+    return factory
+
+
+def check_quotes(ad, out, notes):
+    """Contract H3 and H4: verbatim quotes, answer inside the first, plain text, at most 2 citations."""
+    vault = {k: ad.normalize(v) for k, v in notes.items()}
+    assert out['answer'] and out['answer'] in out['citations'][0]['quote'] and len(out['answer']) <= 200
+    assert 1 <= len(out['citations']) <= 2 and '[[' not in out['answer'] and ']]' not in out['answer']
+    assert all(c['quote'] in vault[c['note']] for c in out['citations'])
+
+
+# ---------------------------------------------------------------- A1, A2, D1, D2, A10
+def test_a1_attribute_present_is_answered(ad, build):
+    out = build(SHIPS, says('green hull')).ask('What colour is the hull of Halcyon?')
+    assert out['answer'] == 'Halcyon has a green hull.' and out['scores']['bound_to'] == ['halcyon']
+    check_quotes(ad, out, SHIPS)
+
+
+def test_a2_attribute_of_another_entity_is_not_used(build):
+    q, read = 'What colour is the hull of Corrie?', says('green hull')
+    assert build(SHIPS, read).ask(q)['answer'] is None
+    assert build(SHIPS, read, subject_bind=False).ask(q)['answer'] == 'Halcyon has a green hull.'
+
+
+def test_d1_unrelated_vault_is_refused(build):
+    a = build(SHIPS, says('Halcyon', 'Corrie', 'Ruth', 'Ivo'))
+    for q in ('Where does Bastian Marchetti live?', "What is Zephyrine's favourite soup?"):
+        out = a.ask(q)
+        assert out['answer'] is None and out['scores']['unknown_subject'] is True
+
+
+def test_d2_deleted_fact_with_the_entity_kept_is_refused(build):
+    notes = dict(SHIPS, halcyon=SHIPS['halcyon'].replace(' Halcyon has a green hull.', ''))
+    notes['corrie'] = notes['corrie'].replace('Corrie carries mail.', 'Corrie carries mail. Corrie has a green hull.')
+    assert build(notes, says('green hull')).ask('What colour is the hull of Halcyon?')['answer'] is None
+
+
+def test_a10_question_without_a_name_binds_nothing_and_leaves_it_to_the_reader(ad, build):
+    q = 'Which boat hauls frozen fish north?'
+    out = build(SHIPS, says('Halcyon hauls')).ask(q)
+    assert out['answer'] == 'Halcyon hauls frozen herring north.' and out['scores']['bound_to'] == []
+    assert build(SHIPS, says()).ask('Which boat ran aground?')['answer'] is None
+
+
+def test_single_unknown_capitalized_word_does_not_refuse(build):
+    out = build(SHIPS, says('Halcyon hauls')).ask('Which boat hauls frozen herring instead of Excel sheets?')
+    assert out['answer'] and out['scores']['unknown_subject'] is False
+
+
+def test_subject_names_ignore_word_parts_and_survive_lowercase(build):
+    a = build(dict(SHIPS, anne=note('Brig Anne', 'Brig Anne sails east.')))
+    assert a._subjects('Where does brig anne sail?') == (['brig anne'], False)
+    assert a._subjects("What is Ivo Brandt's rank?") == (['ivo brandt'], False)
+    assert a._subjects('Where was Captain Ivo Brandt raised?') == (['ivo brandt'], False)
+    assert a._subjects('Where was Ivo Brandtson raised?')[1] is True       # "Brandt" inside "Brandtson" is no match
+
+
+# ---------------------------------------------------------------- hops
+HOP_Q = 'Where was the skipper of Halcyon raised?'
+
+
+def test_hop_answers_from_the_linked_note_and_cites_the_link(ad, build):
+    out = build(SHIPS, says('Cardiff', 'Ruth Adeyemi')).ask(HOP_Q)
+    assert out['answer'] == 'Ruth Adeyemi was raised in Cardiff.'
+    assert [c['note'] for c in out['citations']] == ['ruth', 'halcyon'] and out['scores']['used_hop'] is True
+    check_quotes(ad, out, SHIPS)
+
+
+def test_accepted_hop_shadows_the_single_it_starts_from(ad, build):
+    a = build(SHIPS, says('Cardiff', 'Ruth Adeyemi'))
+    a.scale = (0.0, 1.0)
+    link = {'note': 'halcyon', 'sentence': 'Halcyon is skippered by Ruth Adeyemi.', 'shown': 'Ruth Adeyemi'}
+    single = {'note': 'halcyon', 'sentence': link['sentence'], 'text': 's', 'r': 9.0, 'via': None,
+              'read': {'margin': 9.0, 'said': 'Ruth Adeyemi'}}
+    hop = {'note': 'ruth', 'sentence': 'x', 'text': 'h', 'r': 1.0, 'via': link,
+           'read': {'margin': 1.0, 'said': 'Cardiff'}}
+    assert a._accepted([single, hop]) == [hop]
+    assert a._accepted([single, dict(hop, read={'margin': -1.0, 'said': 'Cardiff'})]) == [single]
+
+
+def test_relation_question_keeps_the_linked_name_as_its_answer(ad, build):
+    """The hop only repeats the linked note's name, so it is degenerate and the single stands."""
+    out = build(SHIPS, says('Ruth Adeyemi')).ask('Who is the skipper of Halcyon?')
+    assert out['answer'] == 'Halcyon is skippered by Ruth Adeyemi.' and out['scores']['used_hop'] is False
+    check_quotes(ad, out, SHIPS)
+
+
+def test_second_hop_answer_may_itself_be_a_link(build):
+    notes = {'wren': note('Wren Holt', 'Wren Holt works for the [[night|Night Desk]].'),
+             'night': note('Night Desk', 'The Night Desk is headed by [[moss|Moss Okoro]].'),
+             'moss': note('Moss Okoro', 'Moss Okoro keeps bees.')}
+    q, read = 'Who is the head of the desk Wren Holt works for?', says('Moss Okoro', 'Night Desk')
+    assert build(notes, read).ask(q)['answer'] == 'The Night Desk is headed by Moss Okoro.'
+    strict = build(notes, read, degenerate='any-link').ask(q)
+    assert strict['answer'] != 'The Night Desk is headed by Moss Okoro.'
+
+
+def test_license_modes(build):
+    """'margin' needs the reader to prefer the link over "no answer"; 'span' only needs it to pick the link."""
+    def doubtful(question, texts, windows):
+        """Names the link, but with a negative margin unless Cardiff is in reach."""
+        out = says('Cardiff', 'Ruth Adeyemi')(question, texts, windows)
+        for t, o in zip(texts, out):
+            if t[o['start']:o['end']] == 'Ruth Adeyemi':
+                o['span'] = -2.0
+        return out
+    assert build(SHIPS, doubtful, license='margin').ask(HOP_Q)['answer'] is None
+    assert build(SHIPS, doubtful, license='span').ask(HOP_Q)['answer'] == 'Ruth Adeyemi was raised in Cardiff.'
+    blind = says('Cardiff')
+    assert build(SHIPS, blind, license='span').ask(HOP_Q)['answer'] is None
+    assert build(SHIPS, blind, license='off').ask(HOP_Q)['answer'] == 'Ruth Adeyemi was raised in Cardiff.'
+
+
+def test_reader_may_answer_only_from_the_last_sentence_of_a_path(build):
+    seen = {}
+
+    def spy(question, texts, windows):
+        """Record the part of each text that may hold the answer."""
+        seen.update((t, [t[a:z] for a, z in ws]) for t, ws in zip(texts, windows))
+        return says('Cardiff', 'Ruth Adeyemi')(question, texts, windows)
+    build(SHIPS, spy).ask('Where was the skipper of the boat Halcyon that hauls frozen herring raised?')
+    path = ('Halcyon hauls frozen herring north.\nHalcyon is skippered by Ruth Adeyemi.\n'
+            'Ruth Adeyemi was raised in Cardiff.')
+    assert seen[path] == ['Ruth Adeyemi was raised in Cardiff.']
+
+
+def test_alias_guard_refuses_a_link_name_when_the_far_side_is_silent(build):
+    q, read = HOP_Q, says('Ruth Adeyemi')
+    notes = dict(SHIPS, ruth=note('Ruth Adeyemi', 'Ruth Adeyemi keeps bees.'))
+    assert build(notes, read).ask(q)['answer'] == 'Halcyon is skippered by Ruth Adeyemi.'
+    assert build(notes, read, alias_guard=True, theta_a=6.0).ask(q)['answer'] is None
+
+
+# ---------------------------------------------------------------- retrieval
+def test_hop_lifts_a_linked_note_but_never_above_its_source(ad, build):
+    notes = dict(SHIPS, **{'n%d' % i: note('Log %d' % i, 'Rain fell on day %d.' % i) for i in range(8)})
+    q = 'Halcyon is skippered by whom?'
+    a = build(notes, beta=5.0, delta=0.5)
+    ranked = a.ask(q)['retrieved']
+    assert ranked[:2] == ['halcyon', 'ruth'] and len(ranked) == len(set(ranked)) == len(notes)
+    assert a.last_scores['ruth'] <= a.last_scores['halcyon'] - ad.HOP_STEP + 1e-6
+    flat = build(notes, beta=0.0, delta=99.0)
+    flat.ask(q)
+    assert flat.last_scores['ruth'] < a.last_scores['ruth']
+    assert build(notes, beta=5.0, delta=0.5, hop_cap=False).ask(q)['retrieved'][0] == 'ruth'
+
+
+def test_dense_hop_scorer_runs(build):
+    assert build(SHIPS, says('Cardiff', 'Ruth Adeyemi'), hop_scorer='dense-e5').ask(HOP_Q)['answer']
+
+
+# ---------------------------------------------------------------- time
+def test_present_question_uses_the_live_note_and_a_past_cue_the_old_one(build):
+    a = build(BERTH, says('berth 3', 'berth 9'))
+    now, then = a.ask('Which berth does the ferry have?'), a.ask(
+        'Which berth did the harbour office originally give the ferry?')
+    assert now['answer'].startswith('The harbour office moved the ferry to berth 9')
+    assert now['retrieved'].index('berth-new') < now['retrieved'].index('berth-old')
+    assert then['answer'] == 'The harbour office gave the ferry berth 3.'
+
+
+@pytest.mark.parametrize('target', ['berth-old', 'nowhere', 'berth-new'])
+def test_lineage_survives_self_missing_and_cyclic_targets(ad, build, target):
+    notes = dict(BERTH)
+    notes['berth-old'] = notes['berth-old'].replace('[[berth-new]]', '[[%s]]' % target)
+    notes['berth-new'] = notes['berth-new'].replace('status: current',
+                                                    'status: superseded\nsuperseded_by: "[[berth-old]]"')
+    check_quotes(ad, build(notes, says('berth')).ask('Which berth does the ferry have?'), notes)
+
+
+@pytest.mark.parametrize('needle, expected', [('berth 3', 'berth-old'), ('berth 9', 'berth-new')])
+def test_conflicting_paths_are_decided_by_reading_both(build, needle, expected):
+    """Without lineage both orders are accepted; the joint read, older note first, picks one."""
+    joint = []
+
+    def read(question, texts, windows):
+        """Each note alone gives its own berth; the two together give `needle`."""
+        if len(windows[0]) == 2:
+            joint.append(texts[0])
+            return says(needle)(question, texts, windows)
+        return says('berth 3', 'berth 9')(question, texts, windows)
+    q = 'Which berth did the harbour office give the ferry?'
+    out = build(BERTH, read, lineage=False, contrast_gap=99).ask(q)
+    assert out['scores']['contrast'] is True and out['citations'][0]['note'] == expected
+    assert joint[0].index('berth 3') < joint[0].index('berth 9')
+    assert build(BERTH, read, lineage=False, contrast=False).ask(q)['scores']['contrast'] is False
+
+
+def test_conflict_the_reader_cannot_settle_is_refused(build):
+    def read(question, texts, windows):
+        """No answer once both orders are in view."""
+        return says(*([] if len(windows[0]) == 2 else ['berth 3', 'berth 9']))(question, texts, windows)
+    a = build(BERTH, read, lineage=False, contrast_gap=99)
+    assert a.ask('Which berth did the harbour office give the ferry?')['answer'] is None
+
+
+# ---------------------------------------------------------------- text, contract, harness
+def test_sentences_keep_quotes_whole_and_drop_broken_markup(ad):
+    raw = ('---\r\ntitle: x\r\n---\r\n\r\n# Head\r\n\r\nDr. Voss keeps version 4.2.1 here. J. Bly wrote\r\nit down. '
+           'See [[a/b.md#c|the log]] now.\r\n\r\n- Émile left.\r\n- Odd [[a|b]c]] here.\r\n- Open [[a|b now.\r\n\r\n'
+           '| a | b |\r\n')
+    got = ad.sentences(raw)
+    assert [s for s, _ in got] == ['Dr. Voss keeps version 4.2.1 here.', 'J. Bly wrote it down.', 'See the log now.',
+                                   'Émile left.', '| a | b |']
+    assert got[2][1] == [('b', 'the log')] and all(s in ad.normalize(raw) for s, _ in got)
+
+
+def test_long_sentence_is_clipped_around_the_span(ad, build):
+    notes = {'corrie': note('Ketch Corrie', 'Corrie ' + 'rolls and pitches ' * 15 + 'until the bell rings at noon '
+                            + 'and rolls again ' * 15 + 'here.')}
+    out = build(notes, says('bell rings at noon')).ask('When does the bell ring on Corrie?')
+    assert 'bell rings at noon' in out['answer']
+    check_quotes(ad, out, notes)
+
+
+def test_same_answers_in_any_order(build):
+    qs = [HOP_Q, 'What colour is the hull of Halcyon?', 'Which boat hauls frozen fish north?',
+          'Where was Ivo Brandt raised?']
+    read = says('Cardiff', 'Aarhus', 'green hull', 'Halcyon hauls', 'Ruth Adeyemi')
+    a, b = build(SHIPS, read), build(SHIPS, read)
+    first = {q: a.ask(q) for q in qs}
+    assert {q: b.ask(q) for q in reversed(qs)} == first
+
+
+def test_empty_notes_and_empty_vault_do_not_crash(build):
+    assert build({'blank': '', 'corrie': SHIPS['corrie']}, says('mail')).ask('What does Corrie carry?')['answer']
+    assert build({'blank': ''}).ask('Anything?')['answer'] is None
+    assert build({}).ask('Anything?')['answer'] is None
+
+
+def test_systems_is_a_literal_dict_of_valid_settings(ad):
+    tree = ast.parse(SOURCE.read_text(encoding='utf-8'))
+    node = next(n for n in tree.body if isinstance(n, ast.Assign) and n.targets[0].id == 'SYSTEMS')
+    systems = ast.literal_eval(node.value)
+    assert systems == ad.SYSTEMS and systems['sgm03-track2b-v2'] == {}
+    for kw in systems.values():
+        a = ad.make(**kw)
+        assert {a.selector_model, a.gate_model} <= set(ad.MODELS)
+    with pytest.raises(ValueError):
+        ad.make(license='maybe')
+
+
+def test_info_pins_and_credits_every_model(ad):
+    info = ad.make().info()
+    assert [m['name'] for m in info['models']] == [ad.E5, ad.GTE, ad.DEBERTA_QA]
+    assert all(re.fullmatch(r'[0-9a-f]{40}', m['revision']) and m['license'] and m['size_mb'] for m in info['models'])
+    cfg = info['config']
+    assert 'deepset' in cfg['attribution'] and cfg['tau'] == 0.0 and cfg['function_words'] and cfg['past_cues']
+
+
+def test_device_honours_the_keyword_then_the_environment(ad, monkeypatch):
+    monkeypatch.setenv('BAKEOFF_DEVICE', 'cuda')
+    assert ad.pick_device('cpu') == 'cpu' and ad.pick_device('auto') == ad.pick_device(None) == 'cuda'
+
+
+def test_no_vault_type_or_id_prefix_in_the_source():
+    code = re.sub(r'""".*?"""', '', SOURCE.read_text(encoding='utf-8'), flags=re.S)
+    for word in ('project', 'tool', 'site', 'team', 'decision', 'person', 'synthetic', 'questions.jsonl', 'make_vault'):
+        assert not re.search(r"['\"]%s\b" % re.escape(word), code), word
+
+
+def test_teardown_releases_models(build):
+    a = build(SHIPS)
+    a.teardown()
+    assert a.encoder is a.selector is a.reader is a.vectors is None
