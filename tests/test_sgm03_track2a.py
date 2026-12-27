@@ -104,9 +104,15 @@ def test_linked_note_with_no_shared_words_is_ranked_by_the_hop(tmp_path):
     assert off.index('ledger') > 1
 
 
-def test_zscore_hop_keeps_a_narrow_cosine_band_in_order():
-    own = MOD.zscore(np.array([0.90, 0.82, 0.81, 0.80, 0.80, 0.80]))
-    assert own[0] > own[5] + 0.7 * own[0]              # with raw cosines 0.80 + 0.7 * 0.90 would win
+def test_hop_cannot_lift_a_neighbour_over_its_seed_in_a_narrow_cosine_band(tmp_path):
+    """e5 cosines sit close together; on raw values 0.80 + 0.7 * 0.90 would put the linked note first."""
+    a = build(tmp_path, {'seed-note': 'See [[linked-note]].', 'linked-note': 'One.', 'c-note': 'Two.',
+                         'd-note': 'Three.', 'e-note': 'Four.', 'f-note': 'Five.'})
+    cos = np.array([0.90 if k == 'seed-note' else 0.80 if k == 'linked-note' else 0.81 for k in a.ids])
+    a.note_vecs = np.stack([cos, np.sqrt(1 - cos ** 2)], axis=1)[a.owner]
+    a.sent_vecs = np.zeros((len(a.sents), 2))
+    a._embed = lambda texts: np.array([[1.0, 0.0]] * len(texts))
+    assert [a.ids[i] for i in a.rank('anything')[0]][:2] == ['seed-note', 'linked-note']
 
 
 def test_linked_pair_quotes_the_second_sentence_and_cites_both(tmp_path):
