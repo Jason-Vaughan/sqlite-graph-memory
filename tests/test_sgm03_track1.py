@@ -402,6 +402,46 @@ def test_a_capitalized_first_word_is_not_an_unknown_name():
         assert a.ask('How is Marrowgate served?')['scores']['named'] == 'unknown'
 
 
+# label, target: dots inside a link label or target never end a sentence
+DOTTED = [
+    ('Dr. Ines Vale', 'ines-vale'), ('Mr. Ines Vale', 'ines-vale'), ('St. Olave Yard', 'olave-yard'), ('J. R. Hale', 'jr-hale'),
+    ('Hale, J. R. "Jack"', 'jr-hale'), ('Pump v1.2', 'pump'), ('Pump v1.2. Mk 3', 'pump'), ('Capt. Ines Vale', 'ines-vale'),
+    ('Ready? Yes! Inn', 'inn'), (None, 'St. Olave Yard'),
+]
+
+
+@pytest.mark.parametrize('label, target', DOTTED)
+def test_a_link_is_never_split(label, target):
+    """T1-A attempt 1 quoted "... [[x|Dr." because the break came inside the link label."""
+    link = '[[%s|%s]]' % (target, label) if label else '[[%s]]' % target
+    first, last = 'The skiff was refitted by %s.' % link, 'Dr. Ames paid 40 crowns.'
+    assert list(t1a.split_note('# Skiff\n\n%s %s\n' % (first, last))) == [first, last]
+
+
+@pytest.mark.parametrize('name', ['T1-A', 'T1-B'])
+@pytest.mark.parametrize('label, target', DOTTED)
+def test_a_dotted_link_label_is_quoted_whole(name, label, target):
+    link = '[[%s|%s]]' % (target, label) if label else '[[%s]]' % target
+    notes = {'skiff': note('Skiff', 'The skiff was refitted by %s. It has 4 oars.' % link)}
+    with Vault(SYSTEMS[name], notes) as a:
+        r = a.ask('Who was the skiff refitted by?')
+    assert r['answer'] == 'The skiff was refitted by %s.' % (label or target)
+    assert r['citations'] == [{'note': 'skiff', 'quote': r['answer']}] and r['answer'] in bc.normalize(notes['skiff'])
+
+
+@pytest.mark.parametrize('name', ['T1-A', 'T1-B'])
+@pytest.mark.parametrize('broken', ['[[ines-vale|Dr. Ines Vale', '[[ines-vale|Ines\n\nVale]]', 'Ines Vale]]'])
+def test_broken_link_markup_is_never_quoted(name, broken):
+    """A link that is not closed in its own paragraph stays raw text, so its sentence cannot be an answer."""
+    notes = {'skiff': note('Skiff', 'The skiff was refitted by %s.\n\nThe skiff has 4 oars.' % broken)}
+    with Vault(SYSTEMS[name], notes) as a:
+        for q in ('Who was the skiff refitted by?', 'How many oars has the skiff?'):
+            r = a.ask(q)
+            for text in [r['answer'] or ''] + [c['quote'] for c in r['citations']]:
+                assert '[[' not in text and ']]' not in text
+        assert r['answer'] == 'The skiff has 4 oars.'
+
+
 def test_published_resources_are_whole():
     import hashlib
     entries = t1a.STOP_TEXT.split()

@@ -42,6 +42,7 @@ FRONT_RX = re.compile(r'\A---\r?\n.*?\r?\n---\r?\n', re.S)
 WORD_RX = re.compile(r'[^\W_]+')
 NAME_RX = re.compile(r"[^\W\d_][\w'’-]*")
 BLOCK_RX = re.compile(r'(?:[-*+]\s|\d+[.)]\s|\|)')
+BRACKETS_RX = re.compile(r'\[\[|\]\]')
 ABBREV_RX = re.compile(r'(?:^|[\s(])(?:[A-Z]|Dr|Mr|Mrs|Ms|Prof|St|Jr|Sr|No|vs|etc|approx|e\.g|i\.e)\.$')
 MONTH = r'(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*'
 DATE_RX = re.compile(r'\b(?:1[0-9]|20)\d\d(?:-\d\d-\d\d)?\b|\b\d{1,2} %s\b|\b%s \d{1,2}\b' % (MONTH, MONTH), re.I)
@@ -103,7 +104,11 @@ class Sentence:
 
 
 def split_note(raw):
-    """Sentences of a note body as raw text. Headings are skipped, wrapped lines are joined."""
+    """Sentences of a note body as raw text. Headings are skipped, wrapped lines are joined.
+
+    A link is never split, whatever its label holds. A sentence with an unclosed link is left out:
+    its raw brackets could not be quoted as plain text.
+    """
     blocks, new = [], True
     for line in FRONT_RX.sub('', raw, count=1).splitlines():
         line = line.strip()
@@ -118,13 +123,15 @@ def split_note(raw):
         else:
             blocks[-1] += ' ' + line
     for text in blocks:
-        start = 0
+        start, links, found = 0, [m.span() for m in WIKI_RX.finditer(text)], []
         for m in re.finditer(r'(?<=[.!?])\s+(?=\S)', text):
             nxt = text[m.end()]
+            if any(a < m.start() < b for a, b in links):
+                continue
             if (nxt.isupper() or nxt.isdigit() or nxt in '["\'(“-') and not ABBREV_RX.search(text[:m.start()]):
-                yield text[start:m.start()]
+                found.append(text[start:m.start()])
                 start = m.end()
-        yield text[start:]
+        yield from (s for s in found + [text[start:]] if not BRACKETS_RX.search(normalize(s)))
 
 
 class Adapter(tangleclaw.Adapter):
