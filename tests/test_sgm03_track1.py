@@ -442,6 +442,21 @@ def test_broken_link_markup_is_never_quoted(name, broken):
         assert r['answer'] == 'The skiff has 4 oars.'
 
 
+@pytest.mark.parametrize('body', [
+    'The skiff has [[4 oars.\n\nThe skiff has 4 oars by [[ada|Ada]]. It is green.',
+    'The skiff has 4 oars, St.\n|---|\n- \nIt is green.',
+])
+def test_a_sentence_that_is_not_verbatim_in_the_note_is_left_out(body):
+    """An unclosed link swallows text up to a later paragraph; a stray table rule joins two lines."""
+    text = note('Skiff', body)
+    got = [bc.normalize(s) for s in t1a.split_note(text)]
+    assert all(s in bc.normalize(text) for s in got), got
+    for make in (t1a.make, t1b.make):
+        with Vault(make, {'skiff': text}) as a:
+            for c in a.ask('How many oars has the skiff?')['citations']:
+                assert c['quote'] in bc.normalize(text)
+
+
 def test_published_resources_are_whole():
     import hashlib
     entries = t1a.STOP_TEXT.split()

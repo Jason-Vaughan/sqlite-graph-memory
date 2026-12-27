@@ -106,10 +106,10 @@ class Sentence:
 def split_note(raw):
     """Sentences of a note body as raw text. Headings are skipped, wrapped lines are joined.
 
-    A link is never split, whatever its label holds. A sentence with an unclosed link is left out:
-    its raw brackets could not be quoted as plain text.
+    A link is never split, whatever its label holds. A sentence is left out if it could not be
+    quoted: it keeps raw brackets, or it is not verbatim in the normalized note.
     """
-    blocks, new = [], True
+    blocks, new, whole = [], True, normalize(raw)
     for line in FRONT_RX.sub('', raw, count=1).splitlines():
         line = line.strip()
         if not line or line.startswith('#'):
@@ -131,7 +131,7 @@ def split_note(raw):
             if (nxt.isupper() or nxt.isdigit() or nxt in '["\'(“-') and not ABBREV_RX.search(text[:m.start()]):
                 found.append(text[start:m.start()])
                 start = m.end()
-        yield from (s for s in found + [text[start:]] if not BRACKETS_RX.search(normalize(s)))
+        yield from (s for s in found + [text[start:]] if normalize(s) in whole and not BRACKETS_RX.search(normalize(s)))
 
 
 class Adapter(tangleclaw.Adapter):
