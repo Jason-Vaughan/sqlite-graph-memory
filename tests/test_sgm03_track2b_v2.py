@@ -94,7 +94,8 @@ def says(*needles, margin=5.0):
 def build(ad, tmp_path, monkeypatch):
     """Factory: write notes, wire in the fakes, return a ready adapter."""
     def factory(notes, read=None, selector=overlap, **kw):
-        """One adapter over `notes`."""
+        """One adapter over `notes`. The relevance weights are in GTE units, so they are off for the fakes."""
+        kw = dict({'gap_weight': 0, 'topic_weight': 0}, **kw)
         for old in tmp_path.glob('*.md'):
             old.unlink()
         for nid, text in notes.items():
@@ -180,11 +181,11 @@ def test_accepted_hop_shadows_the_single_it_starts_from(ad, build):
     a.scale = (0.0, 1.0)
     link = {'note': 'halcyon', 'sentence': 'Halcyon is skippered by Ruth Adeyemi.', 'shown': 'Ruth Adeyemi'}
     single = {'note': 'halcyon', 'sentence': link['sentence'], 'text': 's', 'r': 9.0, 'via': None,
-              'read': {'margin': 9.0, 'said': 'Ruth Adeyemi'}}
+              'score': 9.0, 'read': {'margin': 9.0, 'said': 'Ruth Adeyemi'}}
     hop = {'note': 'ruth', 'sentence': 'x', 'text': 'h', 'r': 1.0, 'via': link,
-           'read': {'margin': 1.0, 'said': 'Cardiff'}}
+           'score': 1.0, 'read': {'margin': 1.0, 'said': 'Cardiff'}}
     assert a._accepted([single, hop]) == [hop]
-    assert a._accepted([single, dict(hop, read={'margin': -1.0, 'said': 'Cardiff'})]) == [single]
+    assert a._accepted([single, dict(hop, score=-1.0)]) == [single]
 
 
 def test_relation_question_keeps_the_linked_name_as_its_answer(ad, build):
@@ -202,6 +203,89 @@ def test_second_hop_answer_may_itself_be_a_link(build):
     assert build(notes, read).ask(q)['answer'] == 'The Night Desk is headed by Moss Okoro.'
     strict = build(notes, read, degenerate='any-link').ask(q)
     assert strict['answer'] != 'The Night Desk is headed by Moss Okoro.'
+
+
+def test_bound_hop_must_leave_from_the_subject(build):
+    """The harbour log mentions Halcyon, but its captain link belongs to another boat."""
+    notes = {'halcyon': note('Schooner Halcyon', 'Halcyon hauls herring.'),
+             'log': note('Harbour log', 'Halcyon left at noon. The pilot boat is skippered by [[ivo|Ivo Brandt]].'),
+             'ivo': SHIPS['ivo']}
+    read = says('Aarhus', 'Ivo Brandt')
+    assert build(notes, read).ask(HOP_Q)['answer'] != 'Ivo Brandt was raised in Aarhus.'
+    assert build(notes, read, hop_bind=False).ask(HOP_Q)['answer'] == 'Ivo Brandt was raised in Aarhus.'
+    named = dict(notes, log=note('Harbour log', 'Rain fell. Halcyon is skippered by [[ivo|Ivo Brandt]].'))
+    assert build(named, read).ask(HOP_Q)['answer'] == 'Ivo Brandt was raised in Aarhus.'
+    free = build(notes, read)
+    assert free._leaves_from('log', 'The pilot boat is skippered by Ivo Brandt.', [('ivo', 'Ivo Brandt')], [])
+    assert free._leaves_from('halcyon', 'Her skipper is Ivo Brandt.', [('ivo', 'Ivo Brandt')], ['halcyon'])
+
+
+MUSEUM = {
+    'kite': note('Paper kite', 'The kite is painted with a heron. It hangs in the east stairwell.'),
+    'clock': note('Longcase clock', 'The clock loses four minutes a day. Its case is walnut.'),
+}
+BIRD_Q = 'which exhibit is painted with a bird?'
+
+
+def test_nameless_question_is_answered_with_the_title_the_reader_picked(ad, build):
+    """The name stands only in the title, so the title is the answer and the fact sentence is cited beside it."""
+    a = build(MUSEUM, says('Paper kite', margin=20.0))
+    out = a.ask(BIRD_Q)
+    assert out['scores']['bound_to'] == [] and out['answer'] == 'Paper kite'
+    assert out['citations'] == [{'note': 'kite', 'quote': 'title: "Paper kite"'},
+                                {'note': 'kite', 'quote': 'The kite is painted with a heron.'}]
+    check_quotes(ad, out, MUSEUM)
+    assert build(MUSEUM, says('Paper kite', margin=20.0), title_read=False).ask(BIRD_Q)['answer'] is None
+
+
+def test_title_is_not_the_answer_when_the_sentence_holds_it_or_the_question_names_something(build):
+    """One sentence with both name and fact is enough, and a named question never gets a title for an answer."""
+    notes = {'kite': note('Paper kite', 'The Paper kite is painted with a heron.')}
+    out = build(notes, says('Paper kite', margin=20.0)).ask(BIRD_Q)
+    assert out['answer'] == 'The Paper kite is painted with a heron.' and len(out['citations']) == 1
+    named = build(MUSEUM, says('Paper kite', 'heron', margin=20.0)).ask('What is the Paper kite painted with?')
+    assert named['scores']['bound_to'] and named['answer'] == 'The kite is painted with a heron.'
+
+
+def test_both_reads_of_a_nameless_question_count(build):
+    """The margins with and without the title are averaged: one weak yes does not outvote a clear no."""
+    a = build(MUSEUM, says('Paper kite', margin=5.0))
+    out = a.ask(BIRD_Q)
+    assert out['answer'] is None and out['scores']['gate_score'] == (5.0 - 9.0) / 2
+
+
+def test_title_quote_prefers_a_line_long_enough_to_earn_credit(ad):
+    """`title:` line, then heading, then a sentence; short lines only when nothing better exists."""
+    fact = 'Everyone aboard Corrie survived.'
+    assert ad.title_quote('---\ntitle: "Paper kite"\n---\n\nBody.', 'Paper kite', []) == 'title: "Paper kite"'
+    assert ad.title_quote('# Village hymnal\n\nBody.', 'Village hymnal', []) == '# Village hymnal'
+    assert ad.title_quote('---\ntitle: Corrie\n---\n\n' + fact, 'Corrie', [fact]) == fact
+    assert ad.title_quote('---\ntitle: Corrie\n---\n\nShe sank.', 'Corrie', ['She sank.']) == 'title: Corrie'
+    assert ad.title_quote('No name here.', 'corrie-file', ['No name here.']) is None
+
+
+def test_title_known_only_from_the_file_name_is_never_the_answer(build):
+    """It cannot be quoted, so the sentence stays the answer."""
+    out = build({'kite': 'It is painted with a heron.\n'}, says('kite', 'heron', margin=20.0)).ask(BIRD_Q)
+    assert out['answer'] == 'It is painted with a heron.' and len(out['citations']) == 1
+
+
+def test_gap_weight_refuses_a_path_far_below_the_best_one(build):
+    """With the fact deleted, a much less relevant sentence must not win because better ones were rejected."""
+    notes = {'halcyon': note('Schooner Halcyon', 'Halcyon was built in a yard of oak. Halcyon left Bergen.')}
+    q = 'Which yard was Halcyon built in?'
+    assert build(notes, says('Bergen')).ask(q)['answer'] == 'Halcyon left Bergen.'
+    assert build(notes, says('Bergen'), gap_weight=5).ask(q)['answer'] is None
+    assert build(notes, says('oak'), gap_weight=5).ask(q)['answer'] == 'Halcyon was built in a yard of oak.'
+
+
+def test_topic_weight_applies_only_to_questions_that_name_nothing(build):
+    """An off-topic sentence needs a larger margin when no name ties it to the question."""
+    read = says('heron', margin=8.0)
+    kw = {'topic_weight': 10, 'topic_center': 99, 'title_read': False}
+    assert build(MUSEUM, read, title_read=False).ask(BIRD_Q)['answer'] == 'The kite is painted with a heron.'
+    assert build(MUSEUM, read, **kw).ask(BIRD_Q)['answer'] is None
+    assert build(MUSEUM, read, **kw).ask('What is the Paper kite painted with?')['answer']
 
 
 def test_license_modes(build):
@@ -289,17 +373,17 @@ def test_conflicting_paths_are_decided_by_reading_both(build, needle, expected):
             return says(needle)(question, texts, windows)
         return says('berth 3', 'berth 9')(question, texts, windows)
     q = 'Which berth did the harbour office give the ferry?'
-    out = build(BERTH, read, lineage=False, contrast_gap=99).ask(q)
+    out = build(BERTH, read, lineage=False, contrast=True, contrast_gap=99).ask(q)
     assert out['scores']['contrast'] is True and out['citations'][0]['note'] == expected
     assert joint[0].index('berth 3') < joint[0].index('berth 9')
-    assert build(BERTH, read, lineage=False, contrast=False).ask(q)['scores']['contrast'] is False
+    assert build(BERTH, read, lineage=False).ask(q)['scores']['contrast'] is False
 
 
 def test_conflict_the_reader_cannot_settle_is_refused(build):
     def read(question, texts, windows):
         """No answer once both orders are in view."""
         return says(*([] if len(windows[0]) == 2 else ['berth 3', 'berth 9']))(question, texts, windows)
-    a = build(BERTH, read, lineage=False, contrast_gap=99)
+    a = build(BERTH, read, lineage=False, contrast=True, contrast_gap=99)
     assert a.ask('Which berth did the harbour office give the ferry?')['answer'] is None
 
 

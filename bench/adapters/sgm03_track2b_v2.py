@@ -10,16 +10,22 @@ Nothing here reads a note's `type:`, its id prefix, or any word list taken from 
    the cap its links would push the note itself out of the top results.
 2. Resolve lineage. `superseded_by` sends a present-tense question to the live replacement.
 3. Bind the subject. When the question names something the vault knows, a path must start at a note
-   that mentions it. A full or possessive proper name found nowhere in the vault means: abstain.
+   that mentions it, and a hop must leave from the subject's own note or from a sentence naming it.
+   A full or possessive proper name found nowhere in the vault means: abstain.
 4. Assemble paths. A single is one sentence. A hop is (best other sentence of the note, link
    sentence, sentence of the linked note), and exists only when the reader, limited to the link
    sentence, picks the link's own text as its best span (the license).
 5. Select and gate. A cross-encoder ranks the paths. A SQuAD 2.0 reader sees the whole path but may
    answer only from its last sentence, and must prefer that span to "no answer". A hop that merely
    names the linked note again is dropped, and an accepted hop replaces the single it starts from.
-6. Contrast. When the two best accepted paths disagree and score about the same, the reader sees both
-   at once and decides.
+   The margin a path needs grows with how far its relevance lies below the best path (gap_weight).
+   A question that names nothing is also held to an absolute relevance (topic_weight, topic_center),
+   and its singles are read twice, with and without the note title in front; the two margins are averaged.
+6. Contrast (optional, off by default). When the two best accepted paths disagree and score about the
+   same, the reader sees both at once and decides.
 7. Quote. The answer is the sentence holding the span, word for word. A hop also cites its link sentence.
+   When a question names nothing and the reader picks the note title ("Which exhibit shows a bird?"),
+   the answer is that title, cited with the line it stands in and the sentence that states the fact.
 """
 import os
 import re
@@ -29,7 +35,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'src'))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from bench_core import normalize  # noqa: E402
+from bench_core import MIN_QUOTE, normalize  # noqa: E402
 
 E5 = 'intfloat/multilingual-e5-base'
 MMARCO = 'cross-encoder/mmarco-mMiniLMv2-L12-H384-v1'
@@ -49,11 +55,17 @@ MODELS = {
 # A literal dict: bench/bakeoff.py reads it without importing this file.
 SYSTEMS = {
     'sgm03-track2b-v2': {},
-    'sgm03-track2b-v2-mmarco': {'selector_model': 'cross-encoder/mmarco-mMiniLMv2-L12-H384-v1'},
+    # gap_weight and topic_weight are in GTE units, so they are off for the other selector.
+    'sgm03-track2b-v2-mmarco': {'selector_model': 'cross-encoder/mmarco-mMiniLMv2-L12-H384-v1',
+                                'gap_weight': 0.0, 'topic_weight': 0.0},
     'sgm03-track2b-v2-nobind': {'subject_bind': False},
     'sgm03-track2b-v2-hop10': {'beta': 1.0, 'delta': 1.0},
     'sgm03-track2b-v2-nocap': {'hop_cap': False},
-    'sgm03-track2b-v2-nocontrast': {'contrast': False},
+    'sgm03-track2b-v2-contrast': {'contrast': True},
+    'sgm03-track2b-v2-nohopbind': {'hop_bind': False},
+    'sgm03-track2b-v2-nogap': {'gap_weight': 0.0},
+    'sgm03-track2b-v2-notopic': {'topic_weight': 0.0},
+    'sgm03-track2b-v2-notitle': {'title_read': False},
     'sgm03-track2b-v2-nolicense': {'license': 'off'},
     'sgm03-track2b-v2-strictlicense': {'license': 'margin'},
     'sgm03-track2b-v2-aliasguard': {'alias_guard': True},
@@ -160,6 +172,18 @@ def sentences(raw):
             out.append((normalize(part), links_in(part)))
     # normalize() resolves well-formed links; a sentence with broken [[markup]] left in it is never quoted.
     return [(s, ls) for s, ls in out if s and '[[' not in s and ']]' not in s]
+
+
+def title_quote(raw, title, sents):
+    """The text to cite for a note's title: its `title:` line, a heading, or a sentence holding it; else None.
+
+    A quote below the bench's MIN_QUOTE earns no credit, so the first long enough one wins, then the longest.
+    """
+    m = FM_RX.match(raw)
+    lines = [x for x in (m.group(1).splitlines() if m else []) if x.lower().startswith('title:')]
+    lines += [x for x in (raw[m.end():] if m else raw).splitlines() if x.startswith('#')]
+    found = [q for q in [normalize(x) for x in lines] + list(sents) if title and title in q]
+    return next((q for q in found if len(q) >= MIN_QUOTE), max(found, key=len, default=None))
 
 
 def clip(sentence, start=0, end=0, limit=MAX_ANSWER):
@@ -307,8 +331,9 @@ class Adapter:
 
     def __init__(self, selector_model=GTE, gate_model=DEBERTA_QA, device='auto', tau=0.0, beta=0.8, delta=0.8,
                  hop_cap=True, hop_scorer='ce', license='span', subject_bind=True,
-                 contrast=True, contrast_gap=0.5, degenerate='target',
-                 alias_guard=False, theta_a=5.0, theta_c=1.0, lineage=True):
+                 hop_bind=True, contrast=False, contrast_gap=0.5, degenerate='target',
+                 alias_guard=False, theta_a=5.0, theta_c=1.0, lineage=True,
+                 gap_weight=20.0, topic_weight=5.0, topic_center=1.6, title_read=True):
         for value, allowed in ((hop_scorer, ('ce', 'dense-e5')), (degenerate, ('target', 'any-link')),
                                (license, ('margin', 'span', 'off'))):
             if value not in allowed:
@@ -322,11 +347,16 @@ class Adapter:
         # "no answer". 'off': always.
         self.license = license
         self.subject_bind = bool(subject_bind)
+        self.hop_bind = bool(hop_bind)               # with a bound subject, a hop must leave from that subject
         self.contrast, self.contrast_gap = bool(contrast), float(contrast_gap)   # gap in z units
         self.degenerate = degenerate                 # 'any-link' also drops answers that are links themselves
         self.alias_guard = bool(alias_guard)
         self.theta_a, self.theta_c = float(theta_a), float(theta_c)              # used only by alias_guard
         self.lineage = bool(lineage)
+        # Reader margin a path must have in hand per unit of cross-encoder relevance: below the best path, and
+        # (only when the question names nothing) below topic_center. Raw cross-encoder units, fitted for GTE.
+        self.gap_weight, self.topic_weight = float(gap_weight), float(topic_weight)
+        self.topic_center, self.title_read = float(topic_center), bool(title_read)
         self.device_used = None
         self.selector = self.reader = self.encoder = None
 
@@ -363,6 +393,9 @@ class Adapter:
                            'present' if self.lineage else None,
                 'past_cues': sorted(PAST_CUES) if self.lineage else None,
                 'license': self.license, 'subject_bind': self.subject_bind,
+                'hop_bind': self.subject_bind and self.hop_bind,
+                'gap_weight': self.gap_weight, 'topic_weight': self.topic_weight,
+                'topic_center': self.topic_center if self.topic_weight else None, 'title_read': self.title_read,
                 'function_words': sorted(QWORDS) if self.subject_bind else None,
                 'path_notes': POOL, 'hop_sentences': HOP_SENTENCES, 'read_top': READ_TOP,
                 'max_sentences': MAX_SENTENCES, 'name_overlap_jaccard': OVERLAP, 'tau': self.tau,
@@ -372,7 +405,8 @@ class Adapter:
                 'title_prefix': 'a sentence that shares no word with its note title is scored with the title in front',
                 'max_answer_chars': MAX_ANSWER, 'max_span_tokens': MAX_SPAN, 'max_tokens': MAX_TOKENS,
                 'stride': STRIDE, 'score_decimals': DECIMALS,
-                'answer': 'one verbatim sentence; a hop also cites the link sentence',
+                'answer': 'one verbatim sentence, a hop also cites the link sentence; or, when the question names '
+                          'nothing, the note title, cited with its line and the supporting sentence',
             },
         }
 
@@ -382,7 +416,7 @@ class Adapter:
         from sqlite_graph_memory import index_notes as ix
         raws = {p.stem.lower(): p.read_text(encoding='utf-8') for p in sorted(Path(vault_dir).glob('*.md'))}
         self.ids = sorted(raws)
-        self.title, self.sents, self.next, self.low = {}, {}, {}, {}
+        self.title, self.sents, self.next, self.low, self.title_line = {}, {}, {}, {}, {}
         texts, self.owner = [], []
         for n, nid in enumerate(self.ids):
             raw, fm = raws[nid], frontmatter(raws[nid])
@@ -392,6 +426,7 @@ class Adapter:
                 if target:
                     self.next[nid] = target[0]
             self.sents[nid] = [(s, [x for x in ls if x[0] in raws and x[0] != nid]) for s, ls in sentences(raw)]
+            self.title_line[nid] = title_quote(raw, self.title[nid], [s for s, _ in self.sents[nid]])
             m = FM_RX.match(raw)
             body = raw[m.end():] if m else raw
             self.low[nid] = plain(self.title[nid] + ' . ' + normalize(body))
@@ -527,7 +562,16 @@ class Adapter:
         text = '\n'.join(t for t, _ in pieces)
         return text, len(text) - len(pieces[-1][1])
 
-    def _paths(self, question, notes, past, memo):
+    def _leaves_from(self, nid, sentence, links, known):
+        """May a hop start here? Yes when nothing is bound, in the bound subject's own note, or when the
+        link sentence names the subject. Any other link belongs to something else in the note."""
+        if not known or not self.hop_bind:
+            return True
+        title, low = plain(self.title[nid]), plain(sentence)
+        linked = {plain(self.title[t]) for t, _ in links}
+        return any(has_phrase(k, title) or has_phrase(k, low) or k in linked for k in known)
+
+    def _paths(self, question, notes, past, memo, known=()):
         """-> (single paths, hop paths, [licensed links]). Notes are the ones a path may start from."""
         singles, tries = [], []
         for nid in notes:
@@ -538,7 +582,8 @@ class Adapter:
                 others = [(-r2, t2, s2) for (s2, _, t2), r2 in zip(rows, rel) if s2 != s]
                 best = min(others) if others else None
                 lead = [(best[1], best[2])] if best and self._z(-best[0]) > 0 else []
-                tries += [(nid, s, t, lead, target, shown) for target, shown in ls]
+                if self._leaves_from(nid, s, ls, known):
+                    tries += [(nid, s, t, lead, target, shown) for target, shown in ls]
         contexts = [self._join(*(lead + [(t, s)])) for _, s, t, lead, _, _ in tries]
         asked = list(dict.fromkeys((c, (at, len(c))) for c, at in contexts))
         reads = dict(zip(asked, self._read(question, [(c, [w]) for c, w in asked])))
@@ -565,6 +610,30 @@ class Adapter:
         return (r - self.scale[0]) / self.scale[1]
 
     # ------------------------------------------------------------------ decision
+    def _score(self, question, paths, named):
+        """Read every path and set `read`, `titled` (the read with the title in front) and `score` on it."""
+        for p, got in zip(paths, self._read(question, [(p['text'], [(p['at'], len(p['text']))]) for p in paths])):
+            p['read'], p['titled'], p['score'] = got, None, got['margin']
+        if self.title_read and not named:
+            singles = [p for p in paths if not p['via']]
+            texts = ['%s. %s' % (self.title[p['note']], p['sentence']) for p in singles]
+            for p, got in zip(singles, self._read(question, [(t, [(0, len(t))]) for t in texts])):
+                p['titled'], p['score'] = got, (p['read']['margin'] + got['margin']) / 2
+        best = max((p['r'] for p in paths), default=0.0)
+        for p in paths:
+            p['score'] -= self.gap_weight * (best - p['r'])
+            if not named:
+                p['score'] += self.topic_weight * (p['r'] - self.topic_center)
+
+    def _title_answer(self, path):
+        """The note title when the reader chose it, it can be quoted, and the sentence does not hold it already."""
+        nid, got = path['note'], path.get('titled')
+        title = self.title[nid]
+        if not got or not self.title_line[nid] or len(title) > MAX_ANSWER or not got['said'].strip() \
+                or got['end'] > len(title) or has_phrase(plain(title), plain(path['sentence'])):
+            return None
+        return title
+
     def _is_degenerate(self, path):
         """A hop whose answer only names the linked note (or, in 'any-link' mode, any link in the sentence)."""
         if path['via'] is None:
@@ -576,7 +645,7 @@ class Adapter:
 
     def _accepted(self, paths):
         """Paths that pass the gate, best first, without degenerate hops and shadowed singles."""
-        ok = [p for p in paths if p['read']['margin'] > self.tau and not self._is_degenerate(p)]
+        ok = [p for p in paths if p['score'] > self.tau and not self._is_degenerate(p)]
         hops = [p['via'] for p in ok if p['via']]
         return [p for p in ok if p['via'] or not any(
             v['note'] == p['note'] and v['sentence'] == p['sentence'] and names_it(p['read']['said'], [v['shown']])
@@ -634,14 +703,13 @@ class Adapter:
             rel = self._relevance(question, [self._text(n, s) for n in roots for s, _ in self.sents[n]], memo)
             mean = sum(rel) / max(len(rel), 1)
             self.scale = (mean, (sum((v - mean) ** 2 for v in rel) / max(len(rel), 1)) ** 0.5 + 1e-9)
-        singles, hops, licensed = ([], [], []) if unknown else self._paths(question, roots, past, memo)
+        singles, hops, licensed = ([], [], []) if unknown else self._paths(question, roots, past, memo, known)
         paths = [p for p in singles + hops
                  if all(any(self._mentions(n, k) for n in {p['note'], (p['via'] or p)['note']}) for k in known)]
         paths = sorted(paths, key=lambda p: (-p['r'], p['text']))
         paths = [p for p in paths if not p['via']][:READ_TOP] + [p for p in paths if p['via']][:READ_TOP]
         paths.sort(key=lambda p: (-p['r'], p['text']))
-        for p, r in zip(paths, self._read(question, [(p['text'], [(p['at'], len(p['text']))]) for p in paths])):
-            p['read'] = r
+        self._score(question, paths, bool(known))
         win, contrasted = self._decide(question, paths, licensed)
         shown = win or (paths[0] if paths else None)
         read = shown['read'] if shown else {}
@@ -650,6 +718,8 @@ class Adapter:
             'top_score': self.last_scores[ranked[0]] if ranked else 0.0,
             'scores': {
                 'qa_margin': read.get('margin'), 'qa_span': read.get('span'), 'qa_null': read.get('null'),
+                'title_margin': shown['titled']['margin'] if shown and shown.get('titled') else None,
+                'gate_score': round(shown['score'], DECIMALS) if shown and 'score' in shown else None,
                 'relevance': shown['r'] if shown else None,
                 'relevance_z': round(self._z(shown['r']), DECIMALS) if shown else None,
                 'used_hop': bool(win and win['via']), 'contrast': contrasted, 'licensed_links': len(licensed),
@@ -664,6 +734,10 @@ class Adapter:
             start = min(max(read['start'] - off, 0), len(s))
             out['answer'] = clip(s, start, min(max(read['end'] - off, start), len(s)))
             out['citations'] = [{'note': win['note'], 'quote': s}]
+            title = None if win['via'] else self._title_answer(win)
+            if title:
+                out['answer'] = title
+                out['citations'].insert(0, {'note': win['note'], 'quote': self.title_line[win['note']]})
             if win['via']:
                 out['citations'].append({'note': win['via']['note'], 'quote': win['via']['sentence']})
         return out
