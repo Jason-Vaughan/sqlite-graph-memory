@@ -15,13 +15,15 @@ Charter SGM-03, Track 1. Standard library and SQLite only: no model, no key. Ran
 4. Score. The share of the question's remaining words found in the sentence or pair, weighted by how
    rare each word is, plus a small preference for people on "who" and for places on "where", minus a
    small cost for a second note.
-5. Shape. "How many" needs a number and "when" needs a date. With no such sentence it abstains.
+5. Shape. "How many" needs any expression of quantity and "when" any expression of time, else it
+   abstains. Both lists are ordinary English, written from general knowledge. Among those that pass,
+   a plain number or a calendar date is preferred.
 6. Lineage. `superseded_by` is followed to the end of the chain. "Original" goes to its start.
 
 It has no synonym table and no list of note types beyond generic words for a person. If the question
 names no entity it answers like v2, from the best overlapping sentence, and abstains only when nothing
-overlaps, so its abstention check covers only questions that name one. It cannot tell an attribute that was never written down from one written in
-other words: that is what sgm03_track1b tries.
+overlaps, so its abstention check covers only questions that name one. It cannot tell an attribute
+that was never written down from one written in other words: that is what sgm03_track1b tries.
 """
 import math
 import re
@@ -43,8 +45,26 @@ BLOCK_RX = re.compile(r'(?:[-*+]\s|\d+[.)]\s|\|)')
 ABBREV_RX = re.compile(r'(?:^|[\s(])(?:[A-Z]|Dr|Mr|Mrs|Ms|Prof|St|Jr|Sr|No|vs|etc|approx|e\.g|i\.e)\.$')
 MONTH = r'(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*'
 DATE_RX = re.compile(r'\b(?:1[0-9]|20)\d\d(?:-\d\d-\d\d)?\b|\b\d{1,2} %s\b|\b%s \d{1,2}\b' % (MONTH, MONTH), re.I)
-NUMBER_RX = re.compile(r'(?<![\w.])\d[\d,]*(?:\.\d+)?(?![\w.]*\.?\d)|\b(?:one|two|three|four|five|six|seven|eight|nine|ten|'
-                       r'eleven|twelve|dozen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million)\b', re.I)
+# Dates that cannot be the count asked for. "1500 people" and "in 1200 homes" stay numbers.
+NOT_A_COUNT_RX = re.compile(r'\b\d{4}-\d\d-\d\d\b|\b\d{1,2} %s\b(?: \d{4}\b)?|\b%s \d{1,2}\b(?:,? \d{4}\b)?|\b%s,? \d{4}\b|'
+                            r'\b(?:in|since|by|until|from|before|after) (?:1[0-9]|20)\d\d\b(?!\s+[a-z])' % (MONTH, MONTH, MONTH), re.I)
+NUMBER_RX = re.compile(
+    r'(?<![\w.])\d[\d,]*(?:\.\d+)?(?![\w.]*\.?\d)|[\u00bc-\u00be\u2150-\u215e]|\b(?:zero|one|two|three|four|five|six|seven|eight|'
+    r'nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|(?:twen|thir|for|fif|six|seven|eigh|nine)ty|'
+    r'hundreds?|thousands?|millions?|billions?|trillions?|dozens?)\b', re.I)
+QUANTITY_RX = re.compile(
+    r'\b(?:no|none|nobody|nothing|never|single|sole|only|alone|once|twice|thrice|both|double|triple|twins?|triplets|pairs?|couple|trio|'
+    r'quartet|score|gross|half|halves|thirds?|quarters?|few|several|many|much|numerous|countless|all|every|each|enough|free|any|some|'
+    r'little|most|unlimited|entire|whole|full|empty)\b', re.I)
+TIME_RX = re.compile(
+    r'\b\d{1,2}[:.]\d\d\b|\b\d{1,2} ?[ap]\.?m\b|\b\d+(?:st|nd|rd|th|s)\b|\b\d{3,4}\b|\b(?:%s)\b' % '|'.join((
+        r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|"
+        r"dec(?:ember)?|(?:mon|tues|wednes|thurs|fri|satur|sun)days?|springs?|summers?|autumns?|fall|winters?|seasons?",
+        r"seconds?|minutes?|hours?|days?|nights?|weeks?|weekends?|fortnights?|months?|quarters?|years?|decades?|century|centuries|ages?|era",
+        r"now|today|tonight|tomorrow|yesterday|mornings?|noon|midday|afternoons?|evenings?|midnight|dawn|dusk|sunrise|sunset|o'clock|"
+        r"daily|nightly|weekly|monthly|quarterly|yearly|annual(?:ly)?|hourly|christmas|easter|holidays?|birthday|anniversary",
+        r"when|whenever|while|once|before|after|afterwards|during|until|till|since|ago|later|earlier|early|late|soon|recently|lately|"
+        r"formerly|previously|currently|always|never|immediately|eventually|first|last|next|then|upon|as soon as|by the time")), re.I)
 PLACE_RX = re.compile(r'\b(?:in|at|from|near) (?:the )?[^\W\d_a-z]')
 SLOT_RX = re.compile(r'\b(?:what|which)\s+(.+)', re.I)
 SHAPES = (('number', re.compile(r'\bhow (?:many|much)\b', re.I)),
@@ -124,10 +144,15 @@ class Adapter(tangleclaw.Adapter):
         out['config'].update({
             'implementation': 'SGM-03 Track 1 experiment on top of tangleclaw-style v2 retrieval (stdlib + SQLite)',
             'answer': 'sentence about the named entity, or a linking sentence plus one sentence of the linked note',
-            'abstain': 'unknown or ambiguous name; no number for "how many"; no date for "when"; support below min_support',
+            'abstain': 'unknown or ambiguous name; no quantity for "how many"; no time for "when"; support below min_support',
             'unnamed_questions': 'no entity in the question: best overlapping sentence of the top 3 notes, abstains only on no overlap',
             'hop_cost': self.hop_cost, 'preference': self.preference, 'incoming_cost': self.incoming_cost,
-            'min_support': self.min_support, 'person_types': sorted(PERSON_TYPES),
+            'min_support': self.min_support,
+            'switches': {k: getattr(self, k) for k in ('bind', 'pairs', 'point', 'type_word', 'shape', 'person')},
+            'type_word': "a question word equal to a linked note's own `type` counts as pointing at that note",
+            'number_pattern': NUMBER_RX.pattern, 'quantity_pattern': QUANTITY_RX.pattern,
+            'date_pattern': DATE_RX.pattern, 'time_pattern': TIME_RX.pattern, 'place_pattern': PLACE_RX.pattern,
+            'person_types': sorted(PERSON_TYPES),
             'stopwords': 'Snowball English, 174 entries, via Apache Lucene english_stop.txt, sha256 2107506a5699',
             'stemmer': None,
         })
@@ -292,14 +317,19 @@ class Adapter(tangleclaw.Adapter):
         return sum(self._weight(w) for w in content if w in keys) / total if total else 1.0
 
     def _fits(self, s, kind, entity):
-        """Does the sentence hold the shape of answer the question asks for?"""
+        """Does the sentence plainly hold the kind of answer the question asks for?"""
         if kind == 'number':
-            return NUMBER_RX.search(DATE_RX.sub(' ', s.text)) is not None
+            return NUMBER_RX.search(NOT_A_COUNT_RX.sub(' ', s.text)) is not None
         if kind == 'date':
             return DATE_RX.search(s.text) is not None
         if kind == 'person':
             return self.person and any(t in self.people and t not in entity for t in s.links)
         return kind == 'place' and PLACE_RX.search(s.text) is not None
+
+    def _possible(self, s, kind):
+        """Could the sentence answer "how many" or "when" in any ordinary wording?"""
+        wide = {'number': QUANTITY_RX, 'date': TIME_RX}.get(kind)
+        return wide is None or self._fits(s, kind, ()) or wide.search(s.text) is not None
 
     def _about(self, s, note):
         """True unless a sentence in this note opens with another note's title and never names this one."""
@@ -341,14 +371,13 @@ class Adapter(tangleclaw.Adapter):
 
     def _best(self, cands, content, pointers, kind, entity):
         """Highest-scoring candidate -> (score, support, link, sentence, margin) or None."""
-        need = self.shape and kind in ('number', 'date')
         scored, seen = [], set()
         for link, s, incoming in cands:
             if len(s.text) > MAX_ANSWER or (link, s) in seen:
                 continue
             seen.add((link, s))
             fits = self._fits(s, kind, entity)
-            if need and not fits:
+            if self.shape and not self._possible(s, kind):
                 continue
             keys = s.keys
             if link:
@@ -359,7 +388,7 @@ class Adapter(tangleclaw.Adapter):
                     continue                                            # the second note adds nothing
                 keys = s.keys | link.keys | named
             support = self._support(content, keys)
-            score = (support + self.preference * (fits and not need) - self.hop_cost * (link is not None)
+            score = (support + self.preference * fits - self.hop_cost * (link is not None)
                      - self.incoming_cost * incoming)
             tie = self._support(content, s.keys)                        # prefer the answer sentence itself
             scored.append(((-round(score, 9), -round(tie, 9), link is not None, s.note, s.index,

@@ -24,6 +24,10 @@ import sgm03_track1a as t1a  # noqa: E402
 import sgm03_track1b as t1b  # noqa: E402
 import tangleclaw as v2  # noqa: E402
 
+# test_bench.py asks whether an adapter hides an installed package, and a loaded module looks installed.
+for _name in ('sgm03_track1a', 'sgm03_track1b', 'tangleclaw'):
+    sys.modules.pop(_name, None)
+
 STOPLIST_SHA256 = 'bb111acccf81334c4292de9d28fb58df6cab2cfaca3521ddf3dc9b138d2f5851'   # the 174 entries, one per line
 SYSTEMS = {'v2': v2.make, 'T1-A': t1a.make, 'T1-B': t1b.make}
 
@@ -183,7 +187,7 @@ ODD = {
     'no-2': note('Pier No. 2', 'Pier No. 2 was built by J. R. Hale. It rests on 48 piles, e.g. oak ones. "Mind the gap!" is painted there.'),
 }
 QUOTE = [
-    ('Which firmware does Beacon run?', '4.2.1'), ('Who wrote Beacon?', 'Dr. Ames'), ('When does Café Été open?', None),
+    ('Which firmware does Beacon run?', '4.2.1'), ('Who wrote Beacon?', 'Dr. Ames'), ('When does Café Été open?', '7 a.m.'),
     ('Who is the owner of Café Été?', 'Žofia Dvořák'), ('What paper is in the Ledger?', 'cotton'), ('What binding has the Ledger?', 'calf'),
     ('What is the Ledger clasp?', 'the beacon (old)'), ('What is the price of a candle in Rates?', '3 pence'),
     ('What is the price of lamp oil in Rates?', '11 pence'), ('Who built Pier No. 2?', 'J. R. Hale'),
@@ -280,7 +284,7 @@ def table(got):
 # The suite was written blind; after its first run five structural flaws were fixed, so it is a
 # development suite now and not evidence of generalisation.
 PUBLISHED = {
-    'A1 attribute added': (11, 12), 'A2 on a neighbour': (1, 12), 'A3 intact': (12, 12), 'A3 removed': (7, 12),
+    'A1 attribute added': (11, 12), 'A2 on a neighbour': (0, 12), 'A3 intact': (12, 12), 'A3 removed': (7, 12),
     'A4 rewording 1': (12, 12), 'A4 rewording 2': (12, 11), 'A4 rewording 3': (11, 4), 'A5 entity edges': (11, 12),
     'A6 bridge decoys': (10, 11), 'A7 lineage': (12, 12), 'A8 quotes': (12, 12), 'A10 missing': (11, 11), 'A10 present': (10, 10),
 }
@@ -363,6 +367,33 @@ def test_a_vault_without_types_or_frontmatter_still_answers_who(name):
     with Vault(SYSTEMS[name], notes) as a:
         assert a.ask('Who sold the pump?')['answer' if name == 'T1-B' else 'retrieved']
         assert a.people == set() and 'Acme' in a.ask('Who was the pump sold by?')['answer']
+
+
+@pytest.mark.parametrize('kind, text, possible', [
+    ('number', 'The crew was thirteen strong.', True), ('number', 'Some 1500 people signed.', True),
+    ('number', 'The firm works in 1200 homes.', True), ('number', 'She had no children.', True),
+    ('number', 'It sank twice.', True), ('number', 'A pair of oars is kept aft.', True), ('number', 'Add 1/2 cup.', True),
+    ('number', 'It opened in March 2020.', False), ('number', 'It opened on 2020-03-04.', False),
+    ('number', 'It opened in 1950.', False), ('number', 'It runs firmware 4.2.1.', False), ('number', 'It is glazed by hand.', False),
+    ('date', 'It opens at 7 a.m. daily.', True), ('date', 'She left after the war.', True), ('date', 'It shuts on Tuesday.', True),
+    ('date', 'He retired in the spring.', True), ('date', 'It was lost ten years ago.', True), ('date', 'It ended in the 1890s.', True),
+    ('date', 'It leaves at noon.', True), ('date', 'It was glazed by hand.', False),
+])
+def test_shape_accepts_ordinary_quantities_and_times(kind, text, possible):
+    """Ruling R5: only a sentence that could not be "how many" or "when" in any wording may be ruled out."""
+    with Vault(t1a.make, {'x': text}) as a:
+        assert a._possible(t1a.Sentence('x', 0, text), kind) is possible
+
+
+def test_the_type_word_does_nothing_without_types():
+    """Ruling R4: a note without `type` is never pointed at by its type, and the setting is disclosed."""
+    notes = {'a': '# Skiff\n\nThe skiff follows [[b|Heron]].\n', 'b': '# Heron\n\nHeron was painted by Ada.\n'}
+    typed = dict(notes, b='---\ntype: ship\n---\n' + notes['b'])
+    q = 'Who painted the ship behind the skiff?'
+    for vault, on, answer in ((notes, True, False), (typed, True, True), (typed, False, False)):
+        with Vault(lambda: t1a.make(type_word=on), vault) as a:
+            assert ('Ada' in (a.ask(q)['answer'] or '')) is answer, (on, answer)
+            assert a.info()['config']['switches']['type_word'] is on
 
 
 def test_a_capitalized_first_word_is_not_an_unknown_name():
